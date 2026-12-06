@@ -1,0 +1,13 @@
+# cargo-audit settings for this repository.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0620: curve25519-dalek's AVX-512 backend can compute wrong
+    # results. We get curve25519-dalek 4.1.3 through spake2 0.4 (pairing),
+    # and 4.x only uses that backend when built with a nightly compiler on a
+    # CPU with avx512ifma. Every LinuxPlay build (CI, Flatpak, AppImage) uses
+    # stable Rust, so the serial or AVX2 backend is used, which are not
+    # affected; the advisory names "compile on stable" as the workaround.
+    # The fix (>= 5.1.0) needs a spake2 release that uses it; drop this then.
+    "RUSTSEC-2026-0620",
+]
