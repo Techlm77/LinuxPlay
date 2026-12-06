@@ -114,11 +114,24 @@ pub enum PairDenied {
 impl std::fmt::Display for PairDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LockedOut(d) => write!(f, "too many wrong PINs from this device; try again in {} s", d.as_secs() + 1),
+            Self::LockedOut(d) => write!(f, "too many wrong PINs or passwords from this device; try again in {} s", d.as_secs() + 1),
             Self::Busy => write!(f, "another pairing is already in progress; try again shortly"),
             Self::RateLimited(d) => write!(f, "too many pairing attempts; try again in {} s", d.as_secs() + 1),
         }
     }
+}
+
+/// How a pairing attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairEnd {
+    /// The right PIN or password.
+    Paired,
+    /// A PIN or password was tried, and it was wrong (or the exchange broke
+    /// off after it was tried, which looks the same).
+    Wrong,
+    /// It ended before anything was tried: nobody typed the PIN in time, or
+    /// the client cancelled. Not a wrong guess, so no lockout.
+    NoGuess,
 }
 
 #[derive(Default)]
@@ -159,15 +172,21 @@ impl PairLimiter {
     }
 
     /// End an attempt started with [`begin`](Self::begin).
-    pub fn finish(&mut self, source: IpAddr, ok: bool, now: Instant) {
+    pub fn finish(&mut self, source: IpAddr, end: PairEnd, now: Instant) {
         self.active = self.active.saturating_sub(1);
         let rec = self.sources.entry(source).or_insert_with(|| SourceRecord::new(now));
         rec.active = rec.active.saturating_sub(1);
         rec.last_seen = now;
-        if ok {
-            rec.failures = 0;
-            rec.locked_until = None;
-            return;
+        match end {
+            PairEnd::Paired => {
+                rec.failures = 0;
+                rec.locked_until = None;
+                return;
+            }
+            // Nothing was guessed, so there is nothing to slow down: only the
+            // global rate counts this one.
+            PairEnd::NoGuess => return,
+            PairEnd::Wrong => {}
         }
         rec.failures += 1;
         if rec.failures >= FREE_FAILURES {
@@ -227,12 +246,28 @@ mod tests {
         let bad = ip("10.0.0.66");
         for _ in 0..FREE_FAILURES {
             l.begin(bad, now).unwrap();
-            l.finish(bad, false, now);
+            l.finish(bad, PairEnd::Wrong, now);
         }
         assert!(matches!(l.begin(bad, now), Err(PairDenied::LockedOut(_))));
         // Somebody else can still pair.
         l.begin(ip("10.0.0.5"), now).unwrap();
-        l.finish(ip("10.0.0.5"), true, now);
+        l.finish(ip("10.0.0.5"), PairEnd::Paired, now);
+    }
+
+    #[test]
+    fn running_out_of_time_is_not_a_wrong_guess() {
+        let mut l = PairLimiter::default();
+        let now = Instant::now();
+        let slow = ip("10.0.0.7");
+        // Someone walks to the host to read the PIN, again and again.
+        for _ in 0..FREE_FAILURES * 2 {
+            l.begin(slow, now).unwrap();
+            l.finish(slow, PairEnd::NoGuess, now);
+        }
+        assert!(l.begin(slow, now).is_ok(), "no lockout without a wrong guess");
+        l.finish(slow, PairEnd::Wrong, now);
+        // A wrong guess still counts from zero, not from the timeouts.
+        assert!(l.sources[&slow].locked_until.is_none());
     }
 
     #[test]
@@ -242,11 +277,11 @@ mod tests {
         let bad = ip("10.0.0.66");
         for _ in 0..FREE_FAILURES {
             l.begin(bad, t0).unwrap();
-            l.finish(bad, false, t0);
+            l.finish(bad, PairEnd::Wrong, t0);
         }
         let t1 = t0 + BASE_LOCKOUT + Duration::from_secs(1);
         l.begin(bad, t1).unwrap();
-        l.finish(bad, false, t1);
+        l.finish(bad, PairEnd::Wrong, t1);
         // The next lockout is twice as long.
         let Err(PairDenied::LockedOut(left)) = l.begin(bad, t1) else { panic!("expected a lockout") };
         assert!(left > BASE_LOCKOUT && left <= BASE_LOCKOUT * 2);
@@ -259,7 +294,7 @@ mod tests {
         let now = Instant::now();
         l.begin(ip("10.0.0.66"), now).unwrap();
         assert_eq!(l.begin(ip("10.0.0.66"), now), Err(PairDenied::Busy));
-        l.finish(ip("10.0.0.66"), false, now);
+        l.finish(ip("10.0.0.66"), PairEnd::Wrong, now);
         assert!(l.begin(ip("10.0.0.66"), now).is_ok());
     }
 
@@ -270,7 +305,7 @@ mod tests {
         for i in 0..GLOBAL_ATTEMPTS {
             let s = ip(&format!("10.1.{i}.1"));
             l.begin(s, now).unwrap();
-            l.finish(s, false, now);
+            l.finish(s, PairEnd::Wrong, now);
         }
         assert!(matches!(l.begin(ip("10.2.0.1"), now), Err(PairDenied::RateLimited(_))));
         assert!(l.begin(ip("10.2.0.1"), now + GLOBAL_WINDOW).is_ok(), "the rate recovers");
@@ -285,7 +320,7 @@ mod tests {
             // Fail once each without hitting the global rate.
             l.attempts.clear();
             if l.begin(s, now).is_ok() {
-                l.finish(s, false, now);
+                l.finish(s, PairEnd::Wrong, now);
             }
         }
         assert!(l.sources.len() <= MAX_SOURCES);

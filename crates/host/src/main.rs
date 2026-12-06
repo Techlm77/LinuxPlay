@@ -37,8 +37,8 @@ struct Cli {
     /// screen-share grant. Only for a computer nobody sits at.
     #[arg(long)]
     unattended: bool,
-    /// Pair with this password instead of a one-time PIN (unattended only).
-    /// Default: the file `linuxplay-host set-password` writes, if any.
+    /// Pair new devices with the password in this file instead of a one-time
+    /// PIN. Default: the file `linuxplay-host set-password` writes, if any.
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
     /// Only offer these displays (comma-separated indices, e.g. 0,1).
@@ -113,7 +113,8 @@ enum Command {
     Deny { id: u64 },
     /// End a session now, or `all` to stop sharing.
     Disconnect { id: String },
-    /// Set the pairing password used with --unattended (read from the terminal).
+    /// Set a pairing password, so new devices can pair without someone
+    /// reading out a PIN (read from the terminal).
     SetPassword {
         /// Remove it instead.
         #[arg(long)]
@@ -305,7 +306,7 @@ async fn main() -> Result<()> {
                 println!("pairing password removed");
             } else {
                 password::save(&path, &password::prompt_new()?)?;
-                println!("saved; it is used when the host runs with --unattended");
+                println!("saved; new devices pair with it from now on (a running host takes it up within seconds)");
             }
             return Ok(());
         }
@@ -318,14 +319,8 @@ async fn main() -> Result<()> {
     let identity = Identity::load_or_create(&dir, "LinuxPlay host")?;
     tracing::info!("host fingerprint {}", tls::fingerprint_display(&identity.fingerprint));
 
-    let password = if cli.unattended {
-        password::load(cli.password_file.as_deref().unwrap_or(&password::default_path()))?
-    } else {
-        if cli.password_file.is_some() {
-            bail!("--password-file only applies with --unattended");
-        }
-        None
-    };
+    let password_file = cli.password_file.clone().unwrap_or_else(password::default_path);
+    let password = password::load(&password_file)?;
     let listen = netif::resolve(cli.listen, &cli.bind)?;
     let exposure = if cli.bind.is_empty() { cli.listen.describe().to_string() } else { "chosen addresses".into() };
     let cfg = HostConfig {
@@ -342,6 +337,7 @@ async fn main() -> Result<()> {
         audio: !cli.no_audio,
         unattended: cli.unattended,
         password,
+        password_file: Some(password_file),
         displays: (!cli.displays.is_empty()).then(|| cli.displays.iter().copied().collect::<BTreeSet<_>>()),
         test_picture: TestPicture { width: cli.test_size.0, height: cli.test_size.1, pattern: cli.test_pattern },
         virtual_display: cli.virtual_display,

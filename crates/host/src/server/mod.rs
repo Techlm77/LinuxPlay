@@ -15,10 +15,11 @@ mod stream;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use linuxplay_net::exposure::Exposure;
 use linuxplay_net::rendezvous::Account;
 use linuxplay_net::tls::{self, Identity};
@@ -63,9 +64,12 @@ pub struct HostConfig {
     /// Paired devices connect without asking, and the Wayland share grant is
     /// remembered. Off by default.
     pub unattended: bool,
-    /// Permanent pairing password (unattended only); without it a one-time
-    /// PIN is shown.
+    /// Permanent pairing password: new devices pair by typing it, from
+    /// anywhere. Without it a one-time PIN is shown on this screen.
     pub password: Option<String>,
+    /// The file the password came from. A running host follows changes to
+    /// it (the Share page, `linuxplay-host set-password`) within seconds.
+    pub password_file: Option<PathBuf>,
     /// Displays clients may stream; `None` means all.
     pub displays: Option<BTreeSet<u32>>,
     /// What the test capture shows.
@@ -103,6 +107,7 @@ impl HostConfig {
             audio: true,
             unattended: false,
             password: None,
+            password_file: None,
             displays: None,
             test_picture: TestPicture::default(),
             virtual_display: false,
@@ -147,6 +152,11 @@ const TRUST_POLL: Duration = Duration::from_secs(2);
 
 pub struct Host {
     cfg: HostConfig,
+    /// The pairing password now; starts as `cfg.password`, and can be
+    /// changed while the host runs.
+    password: Mutex<Option<String>>,
+    /// When the password file last changed, as far as this host knows.
+    password_stamp: Mutex<Option<SystemTime>>,
     identity: Identity,
     capture_kind: CaptureKind,
     pub(crate) timeouts: Timeouts,
@@ -195,9 +205,6 @@ impl Host {
             Some(k) => k,
             None => CaptureKind::detect()?,
         };
-        if cfg.password.is_some() && !cfg.unattended {
-            bail!("a pairing password is only used for unattended access; add --unattended");
-        }
         if !cfg.unattended && capture_kind == CaptureKind::Portal {
             // Persistent sharing is off: forget any grant saved earlier.
             if let Err(e) = portal::remove_token() {
@@ -206,6 +213,8 @@ impl Host {
         }
         let exposure = Exposure::new(&cfg.listen.iter().map(|ip| SocketAddr::new(*ip, cfg.port)).collect::<Vec<_>>());
         Ok(Arc::new(Self {
+            password: Mutex::new(cfg.password.clone()),
+            password_stamp: Mutex::new(cfg.password_file.as_deref().and_then(modified)),
             cfg,
             identity,
             capture_kind,
@@ -344,6 +353,12 @@ impl Host {
     }
 
     /// The devices this host lets connect.
+    /// Change the pairing password (`None`: go back to PINs). Takes effect
+    /// for the next pairing; open sessions and trusted devices stay.
+    pub fn set_password(&self, password: Option<String>) {
+        *self.password.lock().unwrap() = password;
+    }
+
     pub fn trusted(&self) -> Vec<api::TrustedDevice> {
         let trust = self.trust.lock().unwrap();
         trust.clients().iter().map(|c| api::TrustedDevice { name: c.name.clone(), fingerprint: c.fingerprint.clone() }).collect()
@@ -395,6 +410,18 @@ impl Host {
         }
         if let Some(account) = self.cfg.account.clone() {
             tokio::spawn(self.clone().stay_reachable(account));
+        }
+        if self.cfg.unattended && self.capture_kind == CaptureKind::Portal {
+            // Ask for the screen now, while whoever turned sharing on is
+            // still here to answer the dialog; the grant is remembered, so a
+            // device connecting later from elsewhere doesn't wait on a
+            // dialog nobody is there to see.
+            let host = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = host.portal().await {
+                    warn!("screen sharing not granted yet; it will be asked again on the first connection: {e:#}");
+                }
+            });
         }
         self.start_tray(quit.clone(), &shown).await;
         self.spawn_trust_watch();
@@ -475,8 +502,28 @@ impl Host {
                 tick.tick().await;
                 let Some(host) = this.upgrade() else { break };
                 host.enforce_trust(false);
+                host.follow_password_file();
             }
         });
+    }
+
+    /// Take up a new pairing password if its file changed. A file that
+    /// can't be used means PINs again rather than an old password.
+    pub(crate) fn follow_password_file(&self) {
+        let Some(path) = &self.cfg.password_file else { return };
+        let stamp = modified(path);
+        if std::mem::replace(&mut *self.password_stamp.lock().unwrap(), stamp) == stamp {
+            return;
+        }
+        let new = crate::password::load(path).unwrap_or_else(|e| {
+            warn!("the pairing password file can't be used, so new devices pair with a PIN: {e:#}");
+            None
+        });
+        let mut current = self.password.lock().unwrap();
+        if *current != new {
+            info!("pairing password {}", if new.is_some() { "changed" } else { "removed: new devices pair with a PIN" });
+            *current = new;
+        }
     }
 
     /// Re-read the trust store if it changed (or `force`), and end every
@@ -602,4 +649,9 @@ impl control::Handler for Host {
             },
         }
     }
+}
+
+/// When a file was last changed; `None` when there is no such file.
+fn modified(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }

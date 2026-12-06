@@ -16,7 +16,7 @@ use tracing::info;
 use super::stream::StreamGuard;
 use super::{Host, MAX_STREAMS};
 use crate::approval::Decision;
-use crate::limits::{self, PairLimiter, PendingPermit};
+use crate::limits::{self, PairEnd, PairLimiter, PendingPermit};
 use crate::quality::ClientCaps;
 use crate::sessions::{Grant, Ticket};
 
@@ -27,16 +27,18 @@ pub(super) struct HelloInfo {
     pub(super) audio: bool,
 }
 
-/// Ends a pairing attempt in the limiter, as a failure unless marked ok.
+/// Ends a pairing attempt in the limiter. Until the client has tried a PIN
+/// it is not a wrong guess (nobody typed it in time, or they cancelled);
+/// after that it is one unless it succeeded.
 struct PairAttempt {
     limiter: Arc<Mutex<PairLimiter>>,
     source: IpAddr,
-    ok: bool,
+    end: PairEnd,
 }
 
 impl Drop for PairAttempt {
     fn drop(&mut self) {
-        self.limiter.lock().unwrap().finish(self.source, self.ok, Instant::now());
+        self.limiter.lock().unwrap().finish(self.source, self.end, Instant::now());
     }
 }
 
@@ -77,7 +79,7 @@ impl Host {
             acc.signal.send(&HostMsg::Error { message: message.clone() }).await?;
             bail!(message);
         }
-        let mut attempt = PairAttempt { limiter: self.pairing.clone(), source, ok: false };
+        let mut attempt = PairAttempt { limiter: self.pairing.clone(), source, end: PairEnd::NoGuess };
 
         // What the client has to know: an invite's secret, this host's
         // pairing password, or a PIN shown here just for this attempt.
@@ -85,9 +87,10 @@ impl Host {
             Some(id) => Some(self.invites.get(id).context("this invite has expired or was withdrawn")?),
             None => None,
         };
-        let (pin, typed_password, _shown) = match (&invite, &self.cfg.password) {
+        let password = self.password.lock().unwrap().clone();
+        let (pin, typed_password, _shown) = match (&invite, password) {
             (Some(grant), _) => (grant.secret.clone(), true, None),
-            (None, Some(p)) => (p.clone(), true, None),
+            (None, Some(p)) => (p, true, None),
             (None, None) => {
                 let pin = pair::new_pin();
                 let shown = self.pins.show(name, acc.route.peer_ip(), &pin).await;
@@ -101,6 +104,8 @@ impl Host {
         let ClientMsg::PairStart { spake } = acc.signal.expect_within(self.timeouts.pair, "the PIN").await? else {
             bail!("expected PairStart");
         };
+        // From here on a PIN has been tried: failing counts as a wrong guess.
+        attempt.end = PairEnd::Wrong;
         let fail = |e: anyhow::Error| e.context(format!("pairing with {name} failed"));
         let (state, reply, mac) =
             pair::host_respond(&pin, &spake, &self.identity.fingerprint, &acc.client_fp).map_err(fail)?;
@@ -113,7 +118,7 @@ impl Host {
         };
         state.verify(&mac).map_err(fail)?;
 
-        attempt.ok = true;
+        attempt.end = PairEnd::Paired;
         if invite.is_some() {
             // A guest: let in for this visit, never added to the trusted devices.
             info!("{name} came by invite");

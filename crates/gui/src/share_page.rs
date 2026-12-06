@@ -11,6 +11,9 @@ use linuxplay_proto::api::{self, method};
 use crate::ui::Ui;
 use crate::util::{RowList, fingerprint, icon_button, minutes_left, row_button};
 
+/// The shortest pairing password the host takes (it checks again).
+const MIN_PASSWORD: usize = 12;
+
 /// Invite lengths offered, in minutes; the first is the default.
 const INVITE_MINUTES: (f64, f64, f64) = (30.0, 5.0, 1440.0);
 
@@ -23,6 +26,9 @@ pub struct SharePage {
     busy: Cell<bool>,
     spinner: gtk::Spinner,
     account_server: adw::ActionRow,
+    password: adw::ActionRow,
+    set_password: gtk::Button,
+    remove_password: gtk::Button,
     pins: RowList,
     waiting: RowList,
     sessions: RowList,
@@ -59,7 +65,7 @@ impl SharePage {
             .build();
         let unattended = option_row(
             "Let paired devices in without asking",
-            "For a computer nobody sits at. Each connection still shows a notification, and new devices still need a PIN.",
+            "For a computer nobody sits at. Each connection still shows a notification. To pair new devices from elsewhere too, set a pairing password below.",
             s.unattended,
         );
         let audio = option_row("Share sound", "Send this computer's sound to whoever is connected", s.audio);
@@ -77,6 +83,15 @@ impl SharePage {
             options.add(row);
         }
         widget.add(&options);
+
+        let pairing = adw::PreferencesGroup::new();
+        let password = adw::ActionRow::builder().title("Pairing password").build();
+        let remove_password = row_button("Remove", None);
+        let set_password = row_button("Set…", None);
+        password.add_suffix(&remove_password);
+        password.add_suffix(&set_password);
+        pairing.add(&password);
+        widget.add(&pairing);
 
         let pins = RowList::new("Pairing", Some("Type this PIN on the device that is pairing."), None);
         let waiting = RowList::new("Waiting to connect", None, None);
@@ -107,6 +122,9 @@ impl SharePage {
             busy: Cell::new(false),
             spinner,
             account_server,
+            password,
+            set_password: set_password.clone(),
+            remove_password: remove_password.clone(),
             pins,
             waiting,
             sessions,
@@ -160,6 +178,30 @@ impl SharePage {
             let page = page.clone();
             new_invite.connect_clicked(move |_| page.ask_for_invite());
         }
+        {
+            let page = page.clone();
+            set_password.connect_clicked(move |_| page.ask_for_password());
+        }
+        {
+            let page = page.clone();
+            remove_password.connect_clicked(move |_| {
+                let ui = page.ui.clone();
+                page.ui.confirm(
+                    "Remove the pairing password?",
+                    "New devices will pair with a PIN shown on this screen again. Devices already paired stay paired.",
+                    "Remove",
+                    move || {
+                        let ui2 = ui.clone();
+                        ui.spawn(async move {
+                            let _: api::State = ui2.call(method::HOST_SET_PASSWORD, api::SetPassword { password: None }).await?;
+                            ui2.toast("Pairing password removed");
+                            Ok(())
+                        });
+                    },
+                );
+            });
+        }
+        page.show_password(ui.state.borrow().pairing_password);
         page
     }
 
@@ -204,6 +246,7 @@ impl SharePage {
         self.quiet.set(true);
         self.sharing.set_active(state.hosting.is_some());
         self.quiet.set(false);
+        self.show_password(state.pairing_password);
         // Invite links go through the account server.
         let signed_in = state.account.is_some();
         self.new_invite.set_sensitive(signed_in);
@@ -370,6 +413,61 @@ impl SharePage {
             .collect();
         self.trusted.group.set_visible(true);
         self.trusted.set(rows);
+    }
+
+    fn show_password(&self, set: bool) {
+        self.password.set_subtitle(if set {
+            "Set. A new device pairs by typing it, from anywhere it can reach this computer."
+        } else {
+            "Not set. A new device pairs with a PIN shown on this screen, so someone has to be here."
+        });
+        self.set_password.set_label(if set { "Change…" } else { "Set…" });
+        self.remove_password.set_visible(set);
+    }
+
+    /// Ask for a new pairing password, twice, and save it.
+    fn ask_for_password(self: &Rc<Self>) {
+        let body = format!(
+            "New devices type this once to pair, instead of a PIN read off this screen. \
+             Use at least {MIN_PASSWORD} characters, and nothing you use anywhere else. \
+             Unless “Let paired devices in without asking” is on, someone here still approves each connection."
+        );
+        let dialog = adw::AlertDialog::new(Some("Pairing password"), Some(&body));
+        let group = adw::PreferencesGroup::new();
+        let first = adw::PasswordEntryRow::builder().title("Password").activates_default(true).build();
+        let again = adw::PasswordEntryRow::builder().title("Again").activates_default(true).build();
+        group.add(&first);
+        group.add(&again);
+        dialog.set_extra_child(Some(&group));
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_enabled("save", false);
+        // Save only once both match and are long enough.
+        let check = {
+            let (dialog, first, again) = (dialog.clone(), first.clone(), again.clone());
+            move || {
+                let a = first.text();
+                dialog.set_response_enabled("save", a.chars().count() >= MIN_PASSWORD && a == again.text());
+            }
+        };
+        for entry in [&first, &again] {
+            let check = check.clone();
+            entry.connect_changed(move |_| check());
+        }
+        let (ui, entry) = (self.ui.clone(), first.clone());
+        dialog.connect_response(Some("save"), move |_, _| {
+            let password = Some(entry.text().to_string());
+            let ui2 = ui.clone();
+            ui.spawn(async move {
+                let _: api::State = ui2.call(method::HOST_SET_PASSWORD, api::SetPassword { password }).await?;
+                ui2.toast("Pairing password saved");
+                Ok(())
+            });
+        });
+        dialog.present(Some(&self.ui.window));
+        first.grab_focus();
     }
 
     /// Ask how long and with what rights, then make the link and show it.
