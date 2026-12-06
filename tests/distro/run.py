@@ -44,6 +44,10 @@ def stream_ok(result):
     return bool(fps and int(fps.group(1)) >= 5 and re.search(r"Latency \d", stats) and result.get("HOST_STREAM"))
 
 
+# Wheel notches `linuxplay-host input-test` sends each way.
+NOTCHES = 3
+
+
 class Run:
     def __init__(self, V, G, vm, out):
         self.V, self.G, self.vm, self.out = V, G, vm, out
@@ -52,6 +56,10 @@ class Run:
     def guest(self, *args, timeout=900):
         quoted = " ".join("'" + str(a).replace("'", "'\\''") + "'" for a in args)
         r = self.V.ssh_run(self.vm, f"bash ~/{GUEST_DIR}/guest.sh {quoted}", timeout=timeout)
+        # A timed-out run hands back raw bytes.
+        for name in ("stdout", "stderr"):
+            if isinstance(getattr(r, name, ""), bytes):
+                setattr(r, name, getattr(r, name).decode(errors="replace"))
         with open(self.out / "harness.log", "a") as log:
             log.write(f"\n===== guest.sh {' '.join(map(str, args))} (rc {r.returncode}) =====\n{r.stdout}\n{r.stderr}\n")
         kv = parse_kv(r.stdout)
@@ -97,6 +105,74 @@ class Run:
                    + (f" | {kv['WINDOW_PROBLEMS']}" if kv.get("WINDOW_PROBLEMS") else ""))
         self.guest("stop", timeout=30)
 
+    def password(self):
+        """The pairing password through the engine's API, as the window sets it."""
+        rc, kv = self.guest("password", timeout=180)
+        self.result["password"] = kv
+        ok = (kv.get("SHORT_REFUSED") == "yes" and kv.get("SET_RC") == "0" and kv.get("START_RC") == "0"
+              and kv.get("WAITING_ID") and kv.get("PIN_SHOWN") == "no" and kv.get("STATE_PASSWORD") == "yes"
+              and kv.get("PAIRED") == "yes" and kv.get("FILE_MODE") == "600")
+        self.check("pairing_password", ok,
+                   f"short refused {kv.get('SHORT_REFUSED')}, paired {kv.get('PAIRED')}, PIN shown {kv.get('PIN_SHOWN')}, "
+                   f"waiting {kv.get('WAITING_ID') or 'no'}, file mode {kv.get('FILE_MODE')}"
+                   + (f" | {kv['ENGINE_PROBLEMS']}" if kv.get("ENGINE_PROBLEMS") else ""))
+        self.V.pull(self.vm, f"{GUEST_DIR}/engine.log", self.out)
+
+    def input(self, via, desktop):
+        """Wheel notches from `input-test` into a full-screen probe window, through
+        the portal's libei or its D-Bus calls. The portal's dialog is answered here."""
+        import threading
+        box = {}
+        worker = threading.Thread(target=lambda: box.update(kv=self.guest("input", via, timeout=200)[1]))
+        worker.start()
+        self.answer_portal(worker, desktop, via)
+        worker.join()
+        kv = box.get("kv", {})
+        self.result[f"input_{via}"] = kv
+        self.V.pull(self.vm, f"{GUEST_DIR}/*-{via}.log", self.out)
+        try:
+            down, up = float(kv.get("WHEEL_DOWN", 0)), float(kv.get("WHEEL_UP", 0))
+        except ValueError:
+            down = up = 0.0
+        detail = (f"{NOTCHES} notches each way arrived as {down:g} down and {up:g} up "
+                  f"({kv.get('WHEEL_EVENTS', '?')} wheel events); {kv.get('INPUT_PATH_LOG') or kv.get('INPUT_SENT') or 'no path logged'}"
+                  + (f" | {kv['INPUT_PROBLEMS']}" if kv.get("INPUT_PROBLEMS") else ""))
+        right = abs(down - NOTCHES) < 0.25 and abs(up - NOTCHES) < 0.25
+        log = (self.out / f"input-{via}.log")
+        log_text = log.read_text(errors="replace") if log.exists() else ""
+        if not kv.get("INPUT_SENT") and "RemoteDesktop" in log_text and "portal" in log_text.lower():
+            # This desktop has no remote-control portal at all: nothing to measure.
+            self.result.setdefault("observations", {})[f"scroll_{via}"] = {"right": None, "detail": "no RemoteDesktop portal"}
+            print(f"  n/a  scroll_{via}: this desktop has no RemoteDesktop portal", flush=True)
+            return
+        if via == "dbus":
+            # The old path, kept as the fallback: recorded, not required (KDE's
+            # portal shrinks its notches, which is what libei fixes).
+            self.result.setdefault("observations", {})["scroll_dbus"] = {"right": right, "detail": detail}
+            print(f"  info scroll_dbus: {detail}", flush=True)
+        else:
+            self.check(f"scroll_{via}", right, detail)
+
+    def answer_portal(self, worker, desktop, via):
+        """Keep screenshots of the portal's dialog while the test waits on it, and
+        answer it the way this desktop needs (KDE was authorized in advance)."""
+        answer = PORTAL_ANSWERS.get(desktop)
+        answered = answer is None
+        start, n = time.time(), 0
+        while worker.is_alive() and time.time() - start < 60:
+            time.sleep(2)
+            n += 1
+            if n <= 8:
+                self.shot(f"portal-{via}-{n}")
+            if not answered:
+                try:
+                    answered = answer(self.V, self.vm, self.out / f"portal-{via}-answer.png")
+                except Exception as e:
+                    self.result["errors"].append(f"answering the portal: {e}")
+                    answered = True
+                if answered:
+                    print(f"  answered the {desktop} share dialog", flush=True)
+
     def run(self, bundle, snapshot):
         V, G, vm, R = self.V, self.G, self.vm, self.result
         t0 = time.time()
@@ -134,8 +210,113 @@ class Run:
             self.check("x11_capture_plugin", facts.get("X11_CAPTURE") == "yes", "ximagesrc in the package")
             self.stream("x11")
         self.window()
+        self.password()
+        if info.get("SESSION_TYPE") == "wayland" and not args_skip_input():
+            desktop = desktop_family(info.get("DESKTOP", ""))
+            for via in INPUT_VIAS:
+                self.input(via, desktop)
         R["uinput"] = facts.get("UINPUT", "")
         R["seconds"] = round(time.time() - t0)
+
+
+def desktop_family(desktop):
+    d = desktop.upper()
+    return "kde" if "KDE" in d else "gnome" if "GNOME" in d else d.lower()
+
+
+def gnome_answer(V, vm, path):
+    """GNOME's Remote Desktop dialog: switch on "Allow Remote Interaction" (off
+    by default) and press Share. Both sit at fixed offsets from the blue Share
+    button, the topmost accent-coloured thing on screen. False while no dialog shows."""
+    from PIL import Image
+    V.screendump(vm, path)
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    # The accent colour: GNOME's blue (#3584e4) or Ubuntu's orange (#e95420).
+    blue = lambda p: (p[2] > 180 and p[0] < 90 and 100 < p[1] < 170) or (p[0] > 200 and 60 < p[1] < 120 and p[2] < 70)
+    pts = [(x, y) for y in range(0, h // 2, 2) for x in range(0, w, 2) if blue(img.getpixel((x, y)))]
+    if not pts:
+        return False
+    top = min(y for _, y in pts)
+    row = [(x, y) for x, y in pts if y <= top + 30]
+    sx, sy = sum(x for x, _ in row) // len(row), sum(y for _, y in row) // len(row)
+    # The first switch below the button is "Allow Remote Interaction". Off:
+    # a thin grey edge, a white knob (~20 px), a grey track (~20 px). On: an
+    # accent track, then the white knob. Found by its colour runs on a row,
+    # checked a few pixels above and below so text can't pass for one.
+    def kind(p):
+        if min(p) > 244:
+            return "w"
+        if blue(p):
+            return "b"
+        if max(p) - min(p) < 22 and 185 < sum(p) / 3 < 236:
+            return "g"
+        return "o"
+
+    def runs(y, x0, x1):
+        out = []
+        for x in range(x0, x1):
+            k = kind(img.getpixel((x, y)))
+            if out and out[-1][0] == k:
+                out[-1][2] += 1
+            else:
+                out.append([k, x, 1])
+        return out
+
+    def switch_on_row(y, x0, x1):
+        r = runs(y, x0, x1)
+        for i in range(len(r) - 2):
+            (a, _, la), (b, xb, lb), (c, _, lc) = r[i], r[i + 1], r[i + 2]
+            if a == "g" and la <= 6 and b == "w" and 12 <= lb <= 26 and c == "g" and 12 <= lc <= 32:
+                return "off", xb + lb // 2
+            if a == "b" and 10 <= la <= 32 and b == "w" and 12 <= lb <= 26 and c == "b" and lc <= 6:
+                return "on", xb + lb // 2
+        return None
+
+    x0, x1 = max(0, sx - 350), min(w, sx + 90)
+    found = None
+    for y in range(sy + 40, min(h - 5, sy + 400)):
+        hit = switch_on_row(y, x0, x1)
+        if hit and switch_on_row(y - 3, x0, x1) and switch_on_row(y + 3, x0, x1):
+            found = (hit[1], y + 3, hit[0])
+            break
+    if found and found[2] == "off":
+        V.click(vm, found[0], found[1], size=(w, h))
+        time.sleep(0.8)
+    # The button's middle: a gradient can make its left half bluer.
+    xs = [x for x, y in row]
+    sx = (min(xs) + max(xs)) // 2 + 6
+    V.click(vm, sx, sy, size=(w, h))
+    return True
+
+
+def cosmic_answer(V, vm, path):
+    """COSMIC's "Allow remote control?" dialog: pick the screen, then Allow.
+    The dialog sits in the middle of the screen; its title bar is dark grey."""
+    from PIL import Image
+    V.screendump(vm, path)
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    r, g, b = img.getpixel((w // 2, int(h * 0.117)))
+    if not (abs(r - g) < 8 and abs(g - b) < 8 and 40 < r < 110):
+        return False
+    V.click(vm, w // 2, int(h * 0.586), size=(w, h))
+    time.sleep(0.8)
+    V.click(vm, int(w * 0.666), int(h * 0.837), size=(w, h))
+    return True
+
+
+# How to answer the portal's screen-share dialog, per desktop. KDE needs
+# nothing: the guest authorizes LinuxPlay in KDE's permission store first.
+PORTAL_ANSWERS = {"gnome": gnome_answer, "cosmic": cosmic_answer}
+
+
+# Which input paths to test, in order (--via).
+INPUT_VIAS = ["dbus", "libei"]
+
+
+def args_skip_input():
+    return "--no-input" in sys.argv
 
 
 def main():
@@ -146,8 +327,11 @@ def main():
     ap.add_argument("--snapshot", default="clean")
     ap.add_argument("--all", action="store_true", help="every VM that has the snapshot")
     ap.add_argument("--keep-running", action="store_true")
+    ap.add_argument("--no-input", action="store_true", help="skip the portal input (scroll) checks")
+    ap.add_argument("--via", default="dbus,libei", help="input paths to test, in order (default dbus,libei)")
     ap.add_argument("vms", nargs="*")
     a = ap.parse_args()
+    INPUT_VIAS[:] = [v for v in a.via.split(",") if v]
 
     sys.path.insert(0, str(a.lab / "lab"))
     import vm as V, guest as G  # the lab's own modules

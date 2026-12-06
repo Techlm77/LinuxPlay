@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 use crate::clipboard::{self, Port};
 use crate::input::gamepad::{Feedback, Gamepads};
 use ashpd::desktop::clipboard::Clipboard as ClipboardPortal;
+use crate::ei::{Command, EiInput, Target};
 use crate::input::{self, InputTx};
 
 /// The size of a virtual screen. The compositor makes it as large as the
@@ -43,6 +44,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 struct PortalMonitor {
     info: MonitorInfo,
     node: u32,
+    /// The portal's id for the stream, matching a libei region.
+    mapping_id: Option<String>,
     /// The compositor reported no size (a virtual screen): ask for ours.
     choose_size: bool,
 }
@@ -53,6 +56,8 @@ pub struct PortalHost {
     screencast: Arc<Screencast>,
     session: Arc<Session<RemoteDesktop>>,
     monitors: Vec<PortalMonitor>,
+    /// Input straight to the compositor, when it offers libei.
+    ei: Option<EiInput>,
     /// Shares the desktop's clipboard, when the portal offers it.
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -120,7 +125,7 @@ impl PortalHost {
 
         if !persist {
             let (r, clip) = request(&remote, &screencast, &session, None, false, sources).await?;
-            return Self::from_response(remote, screencast, session, r, clip, clipboard);
+            return Self::from_response(remote, screencast, session, r, clip, clipboard).await;
         }
         let saved = match fsutil::read_private_text(&token_path()) {
             Ok(t) => t.filter(|s| !s.trim().is_empty()),
@@ -135,16 +140,16 @@ impl PortalHost {
                 debug!("portal persist attempt failed, retrying without persistence: {e:#}");
                 let session = remote.create_session(Default::default()).await.context("recreating a portal session")?;
                 let (r, clip) = request(&remote, &screencast, &session, None, false, sources).await?;
-                return Self::from_response(remote, screencast, session, r, clip, clipboard);
+                return Self::from_response(remote, screencast, session, r, clip, clipboard).await;
             }
         };
         if let Some(token) = response.restore_token() {
             save_token(token);
         }
-        Self::from_response(remote, screencast, session, response, clip, clipboard)
+        Self::from_response(remote, screencast, session, response, clip, clipboard).await
     }
 
-    fn from_response(
+    async fn from_response(
         remote: RemoteDesktop,
         screencast: Screencast,
         session: Session<RemoteDesktop>,
@@ -173,6 +178,7 @@ impl PortalHost {
                     primary: index == 0,
                 },
                 node: stream.pipe_wire_node_id(),
+                mapping_id: stream.mapping_id().map(str::to_string),
                 choose_size: reported.is_none(),
             });
         }
@@ -184,6 +190,7 @@ impl PortalHost {
             monitors.len(),
             monitors.iter().map(|m| format!("{} {}x{}", m.info.name, m.info.width, m.info.height)).collect::<Vec<_>>().join(", "),
         );
+        let ei = connect_ei(&remote, &session).await;
         let session = Arc::new(session);
         let clipboard_task = clipboard_portal.map(|portal| tokio::spawn(clipboard::portal::serve(portal, session.clone(), clipboard)));
         Ok(Arc::new(Self {
@@ -191,6 +198,7 @@ impl PortalHost {
             screencast: Arc::new(screencast),
             session,
             monitors,
+            ei,
             clipboard_task,
         }))
     }
@@ -260,7 +268,19 @@ impl PortalHost {
         let input = control.then(|| {
             let (tx, rx) = input::channel();
             let gamepads = Gamepads::new(feedback.clone());
-            tokio::spawn(inject(self.remote.clone(), self.session.clone(), mon.node, (width, height), rx, gamepads));
+            let sink = match &self.ei {
+                Some(ei) => Sink::Ei {
+                    ei: ei.clone(),
+                    target: Target { x: mon.info.x, y: mon.info.y, width, height, mapping_id: mon.mapping_id.clone() },
+                },
+                None => Sink::Portal {
+                    remote: self.remote.clone(),
+                    session: self.session.clone(),
+                    node: mon.node,
+                    size: (width as f64, height as f64),
+                },
+            };
+            tokio::spawn(inject(sink, rx, gamepads));
             tx
         });
 
@@ -299,6 +319,60 @@ fn negotiated_size(source: &str) -> Option<(u32, u32)> {
     }
     let _ = pipeline.set_state(gst::State::Null);
     size
+}
+
+/// `linuxplay-host input-test`: share the first monitor, then send a pointer
+/// move to its middle and `notches` wheel notches down and back up through
+/// the same path a client's input takes. Prints which path that was.
+pub async fn input_test(notches: u32) -> Result<()> {
+    let clipboard = clipboard::Clipboard::default();
+    let host = PortalHost::create(PortalOptions { persist: false, virtual_display: false, clipboard: clipboard.port() }).await?;
+    let path = if host.ei.is_some() { "libei" } else { "dbus" };
+    let stream = host.open_stream(0, 30, true).await?;
+    let input = stream.input.clone().context("the stream took no input")?;
+    let send = |ev: InputEvent| input.push(ev).map(drop).map_err(|_| anyhow!("the input queue is full"));
+    let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+    // Let the compositor set its input devices up.
+    pause(2000).await;
+    send(InputEvent::PointerAbs { x: POINTER_MAX / 2, y: POINTER_MAX / 2 })?;
+    pause(500).await;
+    for dy in [120, -120] {
+        for _ in 0..notches {
+            send(InputEvent::Scroll { dx: 0, dy })?;
+            pause(300).await;
+        }
+        pause(500).await;
+    }
+    pause(1000).await;
+    println!("INPUT_TEST_SENT path={path} notches={notches}");
+    drop(stream);
+    host.close().await;
+    Ok(())
+}
+
+/// Ask the portal for a libei connection to the compositor. Without one
+/// (an older portal or desktop) input goes through the portal's D-Bus
+/// calls. `LINUXPLAY_NO_LIBEI=1` chooses those on purpose, for comparing.
+async fn connect_ei(remote: &RemoteDesktop, session: &Session<RemoteDesktop>) -> Option<EiInput> {
+    if std::env::var_os("LINUXPLAY_NO_LIBEI").is_some_and(|v| v != "0") {
+        info!("input through the portal's D-Bus calls (LINUXPLAY_NO_LIBEI is set)");
+        return None;
+    }
+    let fd = match remote.connect_to_eis(session, Default::default()).await {
+        Ok(fd) => fd,
+        Err(e) => {
+            info!("input through the portal's D-Bus calls; this desktop offers no libei ({e})");
+            return None;
+        }
+    };
+    match EiInput::connect(fd).await {
+        Ok(ei) => Some(ei),
+        Err(e) => {
+            // The portal may refuse its D-Bus input calls from now on.
+            warn!("libei didn't start ({e:#}); trying the portal's D-Bus calls instead");
+            None
+        }
+    }
 }
 
 fn save_token(token: &str) {
@@ -361,19 +435,72 @@ async fn request(
     Ok((selected, clipboard))
 }
 
-/// Pump input into the RemoteDesktop portal for one monitor until the channel
-/// closes, then release anything still held. Absolute motion is addressed to
-/// this monitor's `node`; buttons and keys are global to the session.
-async fn inject(
-    remote: Arc<RemoteDesktop>,
-    session: Arc<Session<RemoteDesktop>>,
-    node: u32,
-    size: (u32, u32),
-    mut rx: mpsc::Receiver<InputEvent>,
-    mut gamepads: Gamepads,
-) {
+/// Where one stream's input goes: straight to the compositor over libei, or
+/// one D-Bus call per event through the portal where libei isn't offered.
+enum Sink {
+    Ei { ei: EiInput, target: Target },
+    Portal { remote: Arc<RemoteDesktop>, session: Arc<Session<RemoteDesktop>>, node: u32, size: (f64, f64) },
+}
+
+impl Sink {
+    async fn pointer_abs(&self, x: u16, y: u16) -> Result<()> {
+        let (fx, fy) = (x as f64 / POINTER_MAX as f64, y as f64 / POINTER_MAX as f64);
+        match self {
+            Sink::Ei { ei, target } => ei.send(Command::Abs { fx, fy, target: target.clone() }).await,
+            Sink::Portal { remote, session, node, size: (w, h) } => {
+                let (px, py) = (fx * (w - 1.0).max(0.0), fy * (h - 1.0).max(0.0));
+                Ok(remote.notify_pointer_motion_absolute(session, *node, px, py, Default::default()).await?)
+            }
+        }
+    }
+
+    async fn pointer_rel(&self, dx: f32, dy: f32) -> Result<()> {
+        match self {
+            Sink::Ei { ei, .. } => ei.send(Command::Rel { dx, dy }).await,
+            Sink::Portal { remote, session, .. } => {
+                Ok(remote.notify_pointer_motion(session, dx as f64, dy as f64, Default::default()).await?)
+            }
+        }
+    }
+
+    async fn button(&self, button: MouseButton, pressed: bool) -> Result<()> {
+        match self {
+            Sink::Ei { ei, .. } => ei.send(Command::Button { code: button.evdev() as u32, pressed }).await,
+            Sink::Portal { remote, session, .. } => {
+                Ok(remote.notify_pointer_button(session, button.evdev() as i32, state(pressed), Default::default()).await?)
+            }
+        }
+    }
+
+    /// Whole wheel notches on one axis.
+    async fn scroll(&self, axis: Axis, steps: i32) -> Result<()> {
+        match self {
+            Sink::Ei { ei, .. } => {
+                let units = steps * 120;
+                let (dx, dy) = if axis == Axis::Horizontal { (units, 0) } else { (0, units) };
+                ei.send(Command::Scroll { dx, dy }).await
+            }
+            Sink::Portal { remote, session, .. } => {
+                Ok(remote.notify_pointer_axis_discrete(session, axis, steps, Default::default()).await?)
+            }
+        }
+    }
+
+    async fn key(&self, code: u16, pressed: bool) -> Result<()> {
+        match self {
+            Sink::Ei { ei, .. } => ei.send(Command::Key { code: code as u32, pressed }).await,
+            Sink::Portal { remote, session, .. } => {
+                Ok(remote.notify_keyboard_keycode(session, code as i32, state(pressed), Default::default()).await?)
+            }
+        }
+    }
+}
+
+/// Pump one monitor's input into `sink` until the channel closes, then
+/// release anything still held. Absolute motion is placed on this monitor;
+/// buttons and keys are global to the session.
+async fn inject(sink: Sink, mut rx: mpsc::Receiver<InputEvent>, mut gamepads: Gamepads) {
     use std::collections::HashSet;
-    let (w, h) = (size.0 as f64, size.1 as f64);
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
     let mut scroll = (0i32, 0i32);
@@ -390,16 +517,16 @@ async fn inject(
         if gamepads.handle(&ev) {
             continue;
         }
-        if let Err(e) = apply(&remote, &session, node, (w, h), &mut keys, &mut buttons, &mut scroll, ev).await {
-            debug!("portal input: {e}");
+        if let Err(e) = apply(&sink, &mut keys, &mut buttons, &mut scroll, ev).await {
+            debug!("portal input: {e:#}");
         }
     }
 
     for code in keys.drain().collect::<Vec<_>>() {
-        release_key(&remote, &session, code).await;
+        release_key(&sink, code).await;
     }
     for b in buttons.drain().collect::<Vec<_>>() {
-        release_button(&remote, &session, b).await;
+        release_button(&sink, b).await;
     }
 }
 
@@ -426,77 +553,65 @@ fn merge_motion(mut ev: InputEvent, rx: &mut mpsc::Receiver<InputEvent>, next: &
 
 /// Release a key, retrying once: a key left down on the host is worse than
 /// a duplicate release.
-async fn release_key(remote: &RemoteDesktop, session: &Session<RemoteDesktop>, code: u16) {
+async fn release_key(sink: &Sink, code: u16) {
     for _ in 0..2 {
-        if remote.notify_keyboard_keycode(session, code as i32, KeyState::Released, Default::default()).await.is_ok() {
+        if sink.key(code, false).await.is_ok() {
             return;
         }
     }
     warn!("couldn't release key {code} on the host");
 }
 
-async fn release_button(remote: &RemoteDesktop, session: &Session<RemoteDesktop>, b: MouseButton) {
+async fn release_button(sink: &Sink, b: MouseButton) {
     for _ in 0..2 {
-        if remote.notify_pointer_button(session, b.evdev() as i32, KeyState::Released, Default::default()).await.is_ok() {
+        if sink.button(b, false).await.is_ok() {
             return;
         }
     }
     warn!("couldn't release mouse button {b:?} on the host");
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply(
-    remote: &RemoteDesktop,
-    session: &Session<RemoteDesktop>,
-    node: u32,
-    (w, h): (f64, f64),
+    sink: &Sink,
     keys: &mut std::collections::HashSet<u16>,
     buttons: &mut std::collections::HashSet<MouseButton>,
     scroll: &mut (i32, i32),
     ev: InputEvent,
 ) -> Result<()> {
-    let max = POINTER_MAX as f64;
     match ev {
-        InputEvent::PointerAbs { x, y } => {
-            let px = (x as f64 / max) * (w - 1.0).max(0.0);
-            let py = (y as f64 / max) * (h - 1.0).max(0.0);
-            remote.notify_pointer_motion_absolute(session, node, px, py, Default::default()).await?;
-        }
-        InputEvent::PointerRel { dx, dy } => {
-            remote.notify_pointer_motion(session, dx as f64, dy as f64, Default::default()).await?;
-        }
+        InputEvent::PointerAbs { x, y } => sink.pointer_abs(x, y).await?,
+        InputEvent::PointerRel { dx, dy } => sink.pointer_rel(dx, dy).await?,
         InputEvent::Button { button, pressed } => {
             let changed = if pressed { buttons.insert(button) } else { buttons.remove(&button) };
             if changed {
-                remote.notify_pointer_button(session, button.evdev() as i32, state(pressed), Default::default()).await?;
+                sink.button(button, pressed).await?;
             }
         }
         InputEvent::Scroll { dx, dy } => {
             let v = take_steps(&mut scroll.1, dy);
             if v != 0 {
-                remote.notify_pointer_axis_discrete(session, Axis::Vertical, v, Default::default()).await?;
+                sink.scroll(Axis::Vertical, v).await?;
             }
-            let hstep = take_steps(&mut scroll.0, dx);
-            if hstep != 0 {
-                remote.notify_pointer_axis_discrete(session, Axis::Horizontal, hstep, Default::default()).await?;
+            let h = take_steps(&mut scroll.0, dx);
+            if h != 0 {
+                sink.scroll(Axis::Horizontal, h).await?;
             }
         }
         InputEvent::Key { code, pressed } => {
             if pressed {
-                let r = remote.notify_keyboard_keycode(session, code as i32, KeyState::Pressed, Default::default()).await;
                 // Only track a key as held once the press actually went through.
-                r?;
+                sink.key(code, true).await?;
                 keys.insert(code);
             } else if keys.remove(&code) {
-                release_key(remote, session, code).await;
+                release_key(sink, code).await;
             }
         }
         InputEvent::ReleaseAll => {
             for code in keys.drain().collect::<Vec<_>>() {
-                release_key(remote, session, code).await;
+                release_key(sink, code).await;
             }
             for b in buttons.drain().collect::<Vec<_>>() {
-                release_button(remote, session, b).await;
+                release_button(sink, b).await;
             }
         }
         // Handled before this is called; see `inject`.

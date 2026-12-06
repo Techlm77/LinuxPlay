@@ -69,6 +69,9 @@ on the computer you're connecting from. After that they remember each other.
 Someone at the shared computer approves each connection, unless you turn on
 *Let paired devices in without asking*.
 
+**Can't be at the shared computer to read the PIN?** Set a *Pairing password*
+on its Share page first. New devices then pair by typing that password instead.
+
 If you close the window while sharing or streaming, LinuxPlay keeps running in
 the background. Open it again to bring the window back.
 
@@ -132,8 +135,10 @@ sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
   "Virtual Monitor"; KDE Plasma doesn't support this yet.
 - **Nobody sitting there?** Turn on *Let paired devices in without asking*
   (`linuxplay-host --unattended`). Each connection still shows a notification.
-  To pair new devices without reading a PIN off the screen, set a password
-  with `linuxplay-host set-password` (12 characters or more).
+  To pair new devices from elsewhere too, set a *Pairing password* on the
+  Share page (or with `linuxplay-host set-password`), 12 characters or more.
+  On Wayland the screen-share dialog comes up as soon as you turn sharing on,
+  so answer it before you leave; the desktop remembers the answer.
 - **Managing it remotely**, for example over SSH:
 
 | Command | |

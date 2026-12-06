@@ -13,6 +13,8 @@ use linuxplay_net::{fsutil, tls};
 /// guessing, and the rate limits make online guessing slow, but a pairing
 /// password is long-lived.
 pub const MIN_LEN: usize = 12;
+/// The most a client's password prompt takes.
+pub const MAX_LEN: usize = 128;
 
 pub fn default_path() -> PathBuf {
     tls::config_dir("host").join("password")
@@ -21,6 +23,20 @@ pub fn default_path() -> PathBuf {
 fn check(pw: &str) -> Result<()> {
     if pw.chars().count() < MIN_LEN {
         bail!("the pairing password must be at least {MIN_LEN} characters");
+    }
+    Ok(())
+}
+
+/// A new password must also be one a client can type.
+fn check_new(pw: &str) -> Result<()> {
+    check(pw)?;
+    if pw.chars().count() > MAX_LEN {
+        bail!("the pairing password can be at most {MAX_LEN} characters");
+    }
+    // Anything a client can't type into its prompt (or a newline, which
+    // would cut it short in the file) could never be used.
+    if pw.chars().any(char::is_control) {
+        bail!("the pairing password can't contain control characters");
     }
     Ok(())
 }
@@ -34,7 +50,7 @@ pub fn load(path: &Path) -> Result<Option<String>> {
 }
 
 pub fn save(path: &Path, pw: &str) -> Result<()> {
-    check(pw)?;
+    check_new(pw)?;
     fsutil::write_private(path, format!("{pw}\n").as_bytes())
 }
 
@@ -80,7 +96,7 @@ pub fn prompt_new_account() -> Result<String> {
 /// Ask for a new password twice.
 pub fn prompt_new() -> Result<String> {
     let a = read_hidden(&format!("New pairing password (at least {MIN_LEN} characters): "))?;
-    check(&a)?;
+    check_new(&a)?;
     let b = read_hidden("Again: ")?;
     if a != b {
         bail!("the passwords don't match");
@@ -97,6 +113,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("linuxplay-pw-{}", std::process::id()));
         let path = dir.join("password");
         assert!(save(&path, "short").is_err());
+        assert!(save(&path, "twelve chars\nand more").is_err());
+        assert!(save(&path, &"x".repeat(MAX_LEN + 1)).is_err());
         assert!(load(&path).unwrap().is_none());
         save(&path, "correct horse battery").unwrap();
         assert_eq!(load(&path).unwrap().as_deref(), Some("correct horse battery"));

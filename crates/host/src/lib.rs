@@ -9,6 +9,7 @@ mod audio;
 mod capture;
 mod clipboard;
 pub mod control;
+mod ei;
 mod input;
 mod invites;
 mod limits;

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use linuxplay_client::known_hosts::{KnownHost, KnownHosts};
-use linuxplay_host::Decision;
+use linuxplay_host::{Decision, password};
 use linuxplay_net::rendezvous::{Account, Server};
 use linuxplay_net::tls::{self, Identity};
 use linuxplay_proto::api::{self, RpcError, code, method};
@@ -40,6 +40,8 @@ pub struct Engine {
     /// What the host last reported, for `state` to read without waiting.
     hosting_status: Mutex<Option<api::Hosting>>,
     viewers: Viewers,
+    /// Whether a pairing password is set.
+    pairing_password: Mutex<bool>,
     state: watch::Sender<api::State>,
 }
 
@@ -76,6 +78,7 @@ impl Engine {
             hosting_options: Mutex::new(None),
             hosting_status: Mutex::new(None),
             viewers: Viewers::default(),
+            pairing_password: Mutex::new(password_is_set()),
             state: watch::channel(api::State::default()).0,
         });
         engine.publish();
@@ -98,6 +101,7 @@ impl Engine {
             account,
             hosting: self.hosting_status.lock().unwrap().clone(),
             connections: self.viewers.list(),
+            pairing_password: *self.pairing_password.lock().unwrap(),
         }
     }
 
@@ -195,6 +199,10 @@ impl Engine {
                 let hosting = self.hosting.lock().await;
                 done(hosting.as_ref().ok_or_else(not_hosting)?.host.revoke(&fingerprint).map(drop))
             }
+            method::HOST_SET_PASSWORD => {
+                let api::SetPassword { password } = parse(params)?;
+                self.set_password(password).await
+            }
             method::HOSTS_LIST => done(paired_hosts()),
             method::HOSTS_FORGET => {
                 let api::ById::<String> { id } = parse(params)?;
@@ -260,6 +268,22 @@ impl Engine {
         self.state_value()
     }
 
+    /// Set or remove the pairing password. A running host uses it for the
+    /// next pairing; nobody connected is cut off.
+    async fn set_password(&self, new: Option<String>) -> Result<Value, RpcError> {
+        let path = password::default_path();
+        match &new {
+            Some(pw) => password::save(&path, pw).map_err(failure)?,
+            None => linuxplay_net::fsutil::remove(&path).map_err(failure)?,
+        }
+        *self.pairing_password.lock().unwrap() = new.is_some();
+        info!("pairing password {}", if new.is_some() { "set" } else { "removed" });
+        if let Some(running) = self.hosting.lock().await.as_ref() {
+            running.host.set_password(new);
+        }
+        self.state_value()
+    }
+
     async fn stop_hosting(&self) -> Result<Value, RpcError> {
         if let Some(running) = self.hosting.lock().await.take() {
             running.stop().await;
@@ -275,6 +299,11 @@ impl Engine {
         let Some(options) = *self.hosting_options.lock().unwrap() else { return Ok(()) };
         self.start_hosting(options).await.map(drop)
     }
+}
+
+/// Is a usable pairing password saved?
+fn password_is_set() -> bool {
+    password::load(&password::default_path()).inspect_err(|e| warn!("pairing password: {e:#}")).ok().flatten().is_some()
 }
 
 /// The hosts this device has paired with, most recent first.

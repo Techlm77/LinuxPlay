@@ -60,6 +60,7 @@ pub mod method {
     pub const HOST_UNINVITE: &str = "host.uninvite";
     pub const HOST_TRUSTED: &str = "host.trusted";
     pub const HOST_REVOKE: &str = "host.revoke";
+    pub const HOST_SET_PASSWORD: &str = "host.set_password";
     pub const HOSTS_LIST: &str = "hosts.list";
     pub const HOSTS_FORGET: &str = "hosts.forget";
     pub const CONNECT: &str = "connect";
@@ -133,6 +134,10 @@ pub struct State {
     pub hosting: Option<Hosting>,
     /// Stream windows this engine has open.
     pub connections: Vec<Connection>,
+    /// A pairing password is set: new devices pair by typing it instead of
+    /// a PIN read off this screen.
+    #[serde(default)]
+    pub pairing_password: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -301,6 +306,14 @@ pub struct TrustedDevice {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Revoke {
     pub fingerprint: String,
+}
+
+/// Params of `host.set_password`. No `Debug`, so it can't end up in a log.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SetPassword {
+    /// The new pairing password (12 characters or more); `None` removes it,
+    /// and new devices pair with a PIN again.
+    pub password: Option<String>,
 }
 
 /// A host this device has paired with, from `hosts.list`.

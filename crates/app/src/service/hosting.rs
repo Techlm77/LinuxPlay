@@ -41,11 +41,15 @@ impl Running {
         config.audio = options.audio;
         config.virtual_display = options.virtual_display;
         config.account = account;
-        if options.unattended {
-            // Nobody is there to read a PIN: new devices pair with the
-            // password set by `linuxplay-host set-password`, if there is one.
-            config.password = password::load(&password::default_path())?;
-        }
+        // With a pairing password (set on the Share page or with
+        // `linuxplay-host set-password`), new devices pair by typing it
+        // instead of a PIN read off this screen.
+        // A damaged file means PINs again, not a computer that can't share.
+        config.password = password::load(&password::default_path())
+            .inspect_err(|e| warn!("not using the pairing password: {e:#}"))
+            .ok()
+            .flatten();
+        config.password_file = Some(password::default_path());
         let identity = Identity::load_or_create(&dir, "LinuxPlay host")?;
         let trust = TrustStore::load(dir.join("trusted.toml"))?;
         let accounts = if options.account_server { Some(start_account_server().await?) } else { None };

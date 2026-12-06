@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -66,6 +66,7 @@ async fn rig(name: &str, unattended: bool, displays: Option<BTreeSet<u32>>) -> R
         audio: false,
         unattended,
         password: None,
+        password_file: Some(dir.join("password")),
         displays,
         test_picture: TestPicture { width: 320, height: 240, pattern: TestPattern::Ball },
         virtual_display: false,
@@ -231,6 +232,80 @@ async fn a_stalled_pair_finish_times_out_trusts_nothing_and_frees_the_slot() {
 
     // The pairing slot for this source is free again.
     let (_, auth) = connect(&rig, &me, None, true).await.unwrap();
+    assert!(auth.paired);
+}
+
+#[tokio::test]
+async fn a_pairing_password_works_when_attended_and_still_asks() {
+    let rig = rig("password-attended", false, None).await;
+    rig.host.set_password(Some("correct horse battery".into()));
+    let me = Identity::generate("client").unwrap();
+    let mut conn = ws::connect("127.0.0.1", rig.addr.port(), &me).await.unwrap();
+    let auth = auth::authenticate(&mut conn.signal, &conn.host_fp, &me.fingerprint, None, hello(), |_, password| async move {
+        assert!(password, "the host asks for its password, not a PIN");
+        Some("correct horse battery".to_string())
+    })
+    .await
+    .unwrap();
+    assert!(auth.paired);
+    assert!(rig.host.is_trusted(&me.fingerprint));
+    assert!(rig.host.pins.list().is_empty(), "no PIN is shown");
+    // Attended: someone here still lets the connection in.
+    assert!(matches!(next(&mut conn).await.unwrap(), HostMsg::AwaitingApproval));
+    decide(&rig.host, Decision::Control).await;
+    assert!(matches!(next(&mut conn).await.unwrap(), HostMsg::Approved { .. }));
+
+    // A wrong password pairs nothing.
+    let stranger = Identity::generate("stranger").unwrap();
+    let mut conn = ws::connect("127.0.0.1", rig.addr.port(), &stranger).await.unwrap();
+    let wrong = auth::authenticate(&mut conn.signal, &conn.host_fp, &stranger.fingerprint, None, hello(), |_, _| async {
+        Some("battery horse correct".to_string())
+    })
+    .await;
+    assert!(wrong.is_err());
+    assert!(!rig.host.is_trusted(&stranger.fingerprint));
+}
+
+#[tokio::test]
+async fn a_running_host_follows_its_password_file() {
+    let rig = rig("password-file", true, None).await;
+    crate::password::save(&rig.dir.join("password"), "correct horse battery").unwrap();
+    rig.host.follow_password_file();
+    let me = Identity::generate("client").unwrap();
+    let mut conn = ws::connect("127.0.0.1", rig.addr.port(), &me).await.unwrap();
+    let auth = auth::authenticate(&mut conn.signal, &conn.host_fp, &me.fingerprint, None, hello(), |_, password| async move {
+        assert!(password, "the new password is asked for");
+        Some("correct horse battery".to_string())
+    })
+    .await
+    .unwrap();
+    assert!(auth.paired);
+
+    // Removed: PINs again.
+    std::fs::remove_file(rig.dir.join("password")).unwrap();
+    rig.host.follow_password_file();
+    let other = Identity::generate("other").unwrap();
+    let mut conn = ws::connect("127.0.0.1", rig.addr.port(), &other).await.unwrap();
+    let asked_password = Arc::new(Mutex::new(None));
+    let seen = asked_password.clone();
+    let _ = auth::authenticate(&mut conn.signal, &conn.host_fp, &other.fingerprint, None, hello(), move |_, password| {
+        *seen.lock().unwrap() = Some(password);
+        async { None }
+    })
+    .await;
+    assert_eq!(*asked_password.lock().unwrap(), Some(false), "a PIN is asked for once the file is gone");
+}
+
+#[tokio::test]
+async fn walking_away_from_the_pin_is_not_a_wrong_guess() {
+    let rig = rig("walk-away", true, None).await;
+    let me = Identity::generate("client").unwrap();
+    // More times than the free wrong guesses: the PIN shows, nobody types it.
+    for _ in 0..5 {
+        assert!(connect(&rig, &me, None, false).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (_, auth) = connect(&rig, &me, None, true).await.expect("not locked out");
     assert!(auth.paired);
 }
 

@@ -10,6 +10,11 @@
 #                      portal, which waits STREAM_WAIT s for the share dialog to be
 #                      answered and offers a virtual display)
 #   window             open LinuxPlay's window (as the app menu would) for WINDOW_WAIT s
+#   password           the engine's API as the window uses it: set a pairing password,
+#                      share with approval on, pair a client by the password, deny it
+#   input VIA          a full-screen probe window, then `linuxplay-host input-test`
+#                      through the portal (VIA: libei, or dbus for the portal's own
+#                      calls); the portal's dialog is answered from outside (run.py)
 #   stop               end anything `stream` or `window` left running
 set -u
 APP=io.github.techlm77.LinuxPlay
@@ -182,10 +187,91 @@ window)
     kv ENGINE "$(pgrep -f 'linuxplay service' >/dev/null && echo running || echo 'not running')"
     kv WINDOW_PROBLEMS "$(plain < "$DIR/window.log" | grep -E 'CRITICAL|ERROR|panicked|cannot|Failed' | grep -v -e 'accessibility bus' -e 'Gdk-WARNING.*Vulkan' | cut -c1-200 | head -4 | tr '\n' ';')"
     ;;
+password)
+    import_session || { kv ERROR "no graphical session"; exit 1; }
+    stop_all
+    # Start as strangers: no password, nothing trusted on either side.
+    conf=$(host_config); mkdir -p "$conf"; rm -f "$conf/password" "$conf/trusted.toml" "$(dirname "$conf")/client/known_hosts.toml"
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    [ -n "$ip" ] || ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    kv ADDRESS "$ip"
+    # Engine, API calls and client in one sandbox: the API socket is the
+    # sandbox's own, as it is for the window.
+    inner='
+        linuxplay service > "$D/engine.log" 2>&1 &
+        engine=$!
+        for i in $(seq 50); do linuxplay api state > /dev/null 2>&1 && break; sleep 0.2; done
+        linuxplay api host.set_password "{\"password\":\"too short\"}" > "$D/pw-short.out" 2>&1; echo "SHORT_RC=$?"
+        linuxplay api host.set_password "{\"password\":\"$PW\"}" > "$D/pw-set.out" 2>&1; echo "SET_RC=$?"
+        linuxplay api host.start "{\"unattended\":false,\"audio\":false}" > "$D/start.out" 2>&1; echo "START_RC=$?"
+        LINUXPLAY_PIN="$PW" RUST_LOG=info linuxplay connect "$IP" --display 0 > "$D/client-password.log" 2>&1 &
+        client=$!
+        id=""
+        for i in $(seq 100); do
+            linuxplay api state > "$D/state.json" 2>/dev/null
+            id=$(grep -A3 "\"waiting\": \[" "$D/state.json" | sed -n "s/.*\"id\": \([0-9]*\).*/\1/p" | head -1)
+            [ -n "$id" ] && break
+            sleep 0.2
+        done
+        echo "WAITING_ID=$id"
+        grep -q "\"pins\": \[\]" "$D/state.json" && echo "PIN_SHOWN=no" || echo "PIN_SHOWN=yes"
+        grep -q "\"pairing_password\": true" "$D/state.json" && echo "STATE_PASSWORD=yes" || echo "STATE_PASSWORD=no"
+        [ -n "$id" ] && linuxplay api host.decide "{\"id\":$id,\"decision\":\"deny\"}" > /dev/null 2>&1
+        sleep 2
+        linuxplay api host.stop > /dev/null 2>&1
+        # The sandbox stays open while anything in it runs.
+        kill "$client" "$engine" 2> /dev/null
+        wait
+    '
+    if [ "$KIND" = appimage ]; then
+        out=$(D="$DIR" PW="$PASSWORD" IP="$ip" PATH="$DIR/bin:$PATH" bash -c "mkdir -p \"\$D/bin\"; ln -sf \"$AI\" \"\$D/bin/linuxplay\"; $inner" 2>&1)
+    else
+        out=$(flatpak run --filesystem="$DIR" --command=bash --env=D="$DIR" --env=PW="$PASSWORD" --env=IP="$ip" "$APP" -c "$inner" 2>&1)
+    fi
+    stop_all
+    printf '%s\n' "$out" | grep -E '^[A-Z_]+=' 
+    kv SHORT_REFUSED "$(grep -q 'at least 12' "$DIR/pw-short.out" && echo yes || echo no)"
+    kv FILE_MODE "$(stat -c %a "$conf/password" 2>/dev/null || echo missing)"
+    englog=$(plain < "$DIR/engine.log")
+    kv PAIRED "$(printf '%s\n' "$englog" | grep -q 'paired with' && echo yes || echo no)"
+    kv ENGINE_PROBLEMS "$(printf '%s\n' "$englog" | grep -E ' WARN | ERROR |panicked' | grep -v 'declined\|close_notify\|portal' | cut -c29-220 | head -4 | tr '\n' ';')"
+    ;;
+input)
+    via="${2:-libei}"
+    import_session || { kv ERROR "no graphical session"; exit 1; }
+    kv SESSION_TYPE "${XDG_SESSION_TYPE:-unknown}"
+    stop_all
+    # KDE asks nothing of an app it has authorized for remote desktop.
+    have flatpak && flatpak permission-set kde-authorized remote-desktop "$APP" yes > /dev/null 2>&1
+    if [ "$KIND" = appimage ]; then
+        probe=("$AI" probe-input); tester=(env "LINUXPLAY_NO_LIBEI=$([ "$via" = dbus ] && echo 1 || echo 0)" "$AI" host input-test)
+    else
+        probe=(flatpak run --command=linuxplay "$APP" probe-input)
+        tester=(flatpak run "--env=LINUXPLAY_NO_LIBEI=$([ "$via" = dbus ] && echo 1 || echo 0)" --command=linuxplay-host "$APP" input-test)
+    fi
+    nohup "${probe[@]}" --seconds "${INPUT_WAIT:-80}" > "$DIR/probe-$via.log" 2>&1 &
+    sleep 4
+    # Waits for the portal's dialog, then sends 3 notches down and 3 up.
+    RUST_LOG=info timeout "${INPUT_WAIT:-80}" "${tester[@]}" > "$DIR/input-$via.log" 2>&1
+    kv INPUT_RC $?
+    sleep 1
+    stop_all
+    sleep 1
+    plog=$(plain < "$DIR/probe-$via.log"); hlog=$(plain < "$DIR/input-$via.log")
+    kv PROBE_DRIVER "$(printf '%s\n' "$plog" | sed -n 's/^probe: \([a-z0-9]*\) window.*/\1/p' | head -1)"
+    kv INPUT_SENT "$(printf '%s\n' "$hlog" | sed -n 's/.*INPUT_TEST_SENT //p' | tail -1)"
+    kv INPUT_PATH_LOG "$(printf '%s\n' "$hlog" | grep -o 'input through [a-zA-Z -]*' | head -1)"
+    kv WHEEL_EVENTS "$(printf '%s\n' "$plog" | grep -c '^wheel ')"
+    # SDL counts scrolling up as positive y; the test scrolls down first.
+    kv WHEEL_DOWN "$(printf '%s\n' "$plog" | awk '/^wheel /{for(i=1;i<=NF;i++) if($i ~ /^y=/){v=substr($i,3)+0; if(v<0) s-=v}} END{printf "%.3f", s+0}')"
+    kv WHEEL_UP "$(printf '%s\n' "$plog" | awk '/^wheel /{for(i=1;i<=NF;i++) if($i ~ /^y=/){v=substr($i,3)+0; if(v>0) s+=v}} END{printf "%.3f", s+0}')"
+    # zbus warns about portal objects it can't cache; that is harmless.
+    kv INPUT_PROBLEMS "$(printf '%s\n' "$hlog" | grep -E ' WARN | ERROR |panicked|Error' | grep -v 'properties cache' | cut -c1-220 | head -4 | tr '\n' ';')"
+    ;;
 stop)
     stop_all; kv STOPPED yes
     ;;
 *)
-    echo "usage: $0 install BUNDLE | facts | stream test|x11|portal | window | stop"; exit 2
+    echo "usage: $0 install BUNDLE | facts | stream test|x11|portal | window | password | input libei|dbus | stop"; exit 2
     ;;
 esac
