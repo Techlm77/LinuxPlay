@@ -113,6 +113,15 @@ enum Command {
     Deny { id: u64 },
     /// End a session now, or `all` to stop sharing.
     Disconnect { id: String },
+    /// Check input on this desktop: share the first monitor through the
+    /// portal and send a pointer move and some wheel notches the way a
+    /// client's input goes (a diagnostic).
+    #[command(hide = true)]
+    InputTest {
+        /// Notches down, then the same up.
+        #[arg(long, default_value_t = 3)]
+        notches: u32,
+    },
     /// Set a pairing password, so new devices can pair without someone
     /// reading out a PIN (read from the terminal).
     SetPassword {
@@ -299,6 +308,10 @@ async fn main() -> Result<()> {
             return tell_host(Ctl::Invite { minutes, control: !view_only }).await;
         }
         Some(Command::Uninvite { id }) => return tell_host(Ctl::Uninvite(id)).await,
+        Some(Command::InputTest { notches }) => {
+            gst::init()?;
+            return portal::input_test(notches).await;
+        }
         Some(Command::SetPassword { clear }) => {
             let path = password::default_path();
             if clear {

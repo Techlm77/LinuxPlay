@@ -31,6 +31,14 @@ enum Command {
         /// The host's address or name, as `linuxplay hosts` shows it.
         host: String,
     },
+    /// Print the mouse wheel, buttons and keys a window here receives, raw
+    /// and as a stream would send them (a diagnostic).
+    #[command(hide = true)]
+    ProbeInput {
+        /// How long the window stays open.
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+    },
     /// Call a method of the running engine's API and print the answer.
     Api {
         /// For example `state`, `host.start` or `account.login`.
@@ -75,7 +83,8 @@ fn hostname() -> String {
 /// The command line with `connect` filled in when it starts with a target
 /// instead of a command: `linuxplay 192.168.1.20` means `linuxplay connect …`.
 fn arguments() -> Vec<String> {
-    const WORDS: [&str; 10] = ["connect", "service", "hosts", "forget", "api", "help", "-h", "--help", "-V", "--version"];
+    const WORDS: [&str; 11] =
+        ["connect", "service", "hosts", "forget", "api", "probe-input", "help", "-h", "--help", "-V", "--version"];
     let mut args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|first| !WORDS.contains(&first.as_str())) {
         args.insert(1, "connect".into());
@@ -121,6 +130,7 @@ fn main() -> Result<()> {
         Command::Service => runtime()?.block_on(service::run(hostname())),
         Command::Hosts => hosts::list(),
         Command::Forget { host } => hosts::forget(&host),
+        Command::ProbeInput { seconds } => linuxplay_client::probe::run(seconds),
         Command::Api { method, params } => runtime()?.block_on(ctl::call(&method, params.as_deref())),
     }
 }

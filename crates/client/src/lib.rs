@@ -9,6 +9,7 @@ mod input;
 pub mod known_hosts;
 mod latency;
 mod layout;
+pub mod probe;
 pub mod tailnet;
 pub mod viewer;
 
