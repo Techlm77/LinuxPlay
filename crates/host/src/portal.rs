@@ -322,8 +322,9 @@ fn negotiated_size(source: &str) -> Option<(u32, u32)> {
 }
 
 /// `linuxplay-host input-test`: share the first monitor, then send a pointer
-/// move to its middle and `notches` wheel notches down and back up through
-/// the same path a client's input takes. Prints which path that was.
+/// move to its middle, `notches` wheel notches down and back up, and three
+/// typed keys (a, Shift+a, Shift+1) through the same path a client's input
+/// takes. Prints which path that was.
 pub async fn input_test(notches: u32) -> Result<()> {
     let clipboard = clipboard::Clipboard::default();
     let host = PortalHost::create(PortalOptions { persist: false, virtual_display: false, clipboard: clipboard.port() }).await?;
@@ -343,8 +344,25 @@ pub async fn input_test(notches: u32) -> Result<()> {
         }
         pause(500).await;
     }
+    // Type a, then Shift+a and Shift+1: the window should see "aA!", or
+    // "aA\"" on a UK layout. Shift is held across the key, as a person types.
+    const SHIFT: u16 = 42;
+    for (key, shifted) in [(30, false), (30, true), (2, true)] {
+        if shifted {
+            send(InputEvent::Key { code: SHIFT, pressed: true })?;
+            pause(100).await;
+        }
+        send(InputEvent::Key { code: key, pressed: true })?;
+        pause(100).await;
+        send(InputEvent::Key { code: key, pressed: false })?;
+        if shifted {
+            pause(100).await;
+            send(InputEvent::Key { code: SHIFT, pressed: false })?;
+        }
+        pause(300).await;
+    }
     pause(1000).await;
-    println!("INPUT_TEST_SENT path={path} notches={notches}");
+    println!("INPUT_TEST_SENT path={path} notches={notches} typed=a,shift+a,shift+1");
     drop(stream);
     host.close().await;
     Ok(())

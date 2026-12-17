@@ -1,5 +1,5 @@
 //! `linuxplay probe-input`: a plain window that prints the mouse wheel,
-//! buttons and keys it receives, raw and as the stream window would send
+//! buttons, keys and typed text it receives, raw and as the stream window would send
 //! them to a host. For finding out what a mouse or a desktop delivers, and
 //! for checking a host's input injection from the other end.
 
@@ -24,6 +24,8 @@ pub fn run(seconds: u64) -> Result<()> {
         .build()
         .map_err(|e| anyhow!("opening the window: {e}"))?;
     let mut events = sdl.event_pump().map_err(|e| anyhow!("starting the event loop: {e}"))?;
+    // Text events show what the keys typed, Shift and all.
+    video.text_input().start(&window);
     println!("probe: {} window open for {seconds} s", video.current_video_driver());
 
     let mapper = InputMapper::new();
@@ -43,6 +45,7 @@ pub fn run(seconds: u64) -> Result<()> {
                 Event::MouseButtonDown { mouse_btn, .. } => println!("button {mouse_btn:?} down"),
                 Event::MouseButtonUp { mouse_btn, .. } => println!("button {mouse_btn:?} up"),
                 Event::KeyDown { scancode: Some(s), repeat: false, .. } => println!("key {s:?} down"),
+                Event::TextInput { text, .. } => println!("text {text:?}"),
                 _ => {}
             }
         }
