@@ -8,6 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default; only the release job (below) may write, to publish.
+permissions:
+  contents: read
+
 # Build in a clean container for each distro, installing exactly the
 # dependencies the README lists, so a release "builds first time" everywhere.
 # Runs on the ubuntu-latest runner and drives each distro with `docker run`
