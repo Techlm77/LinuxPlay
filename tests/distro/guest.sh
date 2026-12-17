@@ -265,6 +265,8 @@ input)
     # SDL counts scrolling up as positive y; the test scrolls down first.
     kv WHEEL_DOWN "$(printf '%s\n' "$plog" | awk '/^wheel /{for(i=1;i<=NF;i++) if($i ~ /^y=/){v=substr($i,3)+0; if(v<0) s-=v}} END{printf "%.3f", s+0}')"
     kv WHEEL_UP "$(printf '%s\n' "$plog" | awk '/^wheel /{for(i=1;i<=NF;i++) if($i ~ /^y=/){v=substr($i,3)+0; if(v>0) s+=v}} END{printf "%.3f", s+0}')"
+    # The test types a, Shift+a, Shift+1: "aA!" on a US layout, "aA\"" on a UK one.
+    kv TYPED "$(printf '%s\n' "$plog" | sed -n 's/^text "\(.*\)"$/\1/p' | tr -d '\n')"
     # zbus warns about portal objects it can't cache; that is harmless.
     kv INPUT_PROBLEMS "$(printf '%s\n' "$hlog" | grep -E ' WARN | ERROR |panicked|Error' | grep -v 'properties cache' | cut -c1-220 | head -4 | tr '\n' ';')"
     ;;
