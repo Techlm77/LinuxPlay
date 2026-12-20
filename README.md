@@ -176,8 +176,8 @@ encoding (the VMs have no GPU), so real computers are faster.
 | System | Desktop | Flatpak | AppImage | Extra steps |
 |---|---|---|---|---|
 | Arch Linux | GNOME 51 | ✓ 7.5 ms | ✓ 7.2 ms | – |
-| Arch Linux | Hyprland 0.57 | ✓ 7.3 ms | ✓ 7.3 ms | install Flatpak |
-| Arch Linux | sway 1.12 | ✓ 7.6 ms | ✓ 7.4 ms | install Flatpak |
+| Arch Linux | Hyprland 0.57 ¹ | ✓ 7.3 ms | ✓ 7.3 ms | install Flatpak |
+| Arch Linux | sway 1.12 ¹ | ✓ 7.6 ms | ✓ 7.4 ms | install Flatpak |
 | Arch Linux | KDE Plasma 6.8 | ✓ 7.8 ms | ✓ 7.4 ms | – |
 | Bazzite | KDE Plasma 6.8 | ✓ 8.4 ms | ✓ 7.7 ms | – |
 | CachyOS | KDE Plasma 6.8 | ✓ 7.5 ms | ✓ 6.8 ms | install Flatpak |
@@ -197,7 +197,12 @@ encoding (the VMs have no GPU), so real computers are faster.
 | Zorin OS 18.1 | GNOME 46 | ✓ 8.9 ms | ✓ 7.9 ms | – |
 | openSUSE Tumbleweed | KDE Plasma 6.8 | ✓ 7.8 ms | ✓ 7.7 ms | – |
 
-Wayland unless marked X11. On X11 the real screen was captured too.
+Wayland unless marked X11. On X11 the real screen was captured too. On
+Wayland the stream carried a test picture, and sharing a screen through the
+desktop was checked separately on GNOME, KDE Plasma and COSMIC.
+
+¹ Connecting from here works. Sharing this desktop's own screen doesn't yet: see
+[Compatibility](#compatibility).
 
 ## Security
 
@@ -235,8 +240,11 @@ Don't use Tailscale Funnel for LinuxPlay; it puts things on the public internet.
 ## Compatibility
 
 - **X11:** any desktop or window manager.
-- **Wayland:** GNOME, KDE Plasma and wlroots desktops (sway, Hyprland), through
-  `xdg-desktop-portal`. The desktop asks once before sharing the screen.
+- **Wayland:** GNOME, KDE Plasma and COSMIC, through `xdg-desktop-portal`. The
+  desktop asks once before sharing the screen.
+- **sway, Hyprland and labwc** (Raspberry Pi OS): you can connect to other
+  computers from them, but not share their own screen yet. Their portals don't
+  offer remote control, which LinuxPlay still needs. A fix is being worked on.
 - **GPUs:** AMD and Intel (VA-API), Nvidia (NVENC/NVDEC), Vulkan Video, or
   software, picked automatically.
 - **Tray icon** (standalone host): shown on KDE and most panels; GNOME needs the
