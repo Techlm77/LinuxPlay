@@ -876,7 +876,12 @@ mod tests {
         let caps = |exactly| {
             let step = wanted("video/x-raw", 60, ",width=1920,height=1080", exactly);
             let filter = gstreamer::parse::launch(&format!("identity ! {step} ! identity")).unwrap();
-            let filter = filter.downcast::<gstreamer::Bin>().unwrap().by_name("capsfilter0");
+            // By its kind, not by GStreamer's own name "capsfilter0": the tests run side by side in one
+            // process, and that number counts every capsfilter made so far.
+            let bin = filter.downcast::<gstreamer::Bin>().unwrap();
+            let filter = bin.iterate_elements().into_iter().flatten().find(|e| {
+                e.factory().is_some_and(|f| f.name() == "capsfilter")
+            });
             filter.map(|f| f.property::<gstreamer::Caps>("caps"))
         };
         // What xdg-desktop-portal-wlr offers for a fast and a 59.95 Hz screen.
