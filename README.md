@@ -199,9 +199,10 @@ encoding (the VMs have no GPU), so real computers are faster.
 
 Wayland unless marked X11. On X11 the real screen was captured too. On
 Wayland the stream carried a test picture, and sharing a screen through the
-desktop was checked separately on GNOME, KDE Plasma and COSMIC.
+desktop was checked separately on GNOME, KDE Plasma, COSMIC, sway, Hyprland and
+labwc (Raspberry Pi OS).
 
-¹ Connecting from here works. Sharing this desktop's own screen doesn't yet: see
+¹ The Flatpak can share this desktop's screen, but only to watch: see
 [Compatibility](#compatibility).
 
 ## Security
@@ -242,9 +243,12 @@ Don't use Tailscale Funnel for LinuxPlay; it puts things on the public internet.
 - **X11:** any desktop or window manager.
 - **Wayland:** GNOME, KDE Plasma and COSMIC, through `xdg-desktop-portal`. The
   desktop asks once before sharing the screen.
-- **sway, Hyprland and labwc** (Raspberry Pi OS): you can connect to other
-  computers from them, but not share their own screen yet. Their portals don't
-  offer remote control, which LinuxPlay still needs. A fix is being worked on.
+- **sway, Hyprland and labwc** (Raspberry Pi OS): sharing works through their
+  portals (`xdg-desktop-portal-wlr`, or `-hyprland`); the desktop asks which
+  monitor to share. The AppImage can be controlled with mouse and keyboard.
+  The Flatpak can only be watched there, because these desktops keep mouse and
+  keyboard control from Flatpak apps; LinuxPlay says so at both ends. The
+  clipboard isn't shared on these desktops.
 - **GPUs:** AMD and Intel (VA-API), Nvidia (NVENC/NVDEC), Vulkan Video, or
   software, picked automatically.
 - **Tray icon** (standalone host): shown on KDE and most panels; GNOME needs the

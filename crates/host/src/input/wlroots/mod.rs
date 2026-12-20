@@ -16,7 +16,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -46,8 +46,6 @@ use super::x11::notches;
 const SUBPIXEL: u32 = 256;
 /// How far one wheel notch scrolls, as compositors report a real wheel.
 const NOTCH_DISTANCE: f64 = 15.0;
-/// Long enough for the desktop to draw the pointer where it went.
-const STIR_PAUSE: Duration = Duration::from_millis(60);
 /// Largest keymap read; real ones are well under 100 kB.
 const MAX_KEYMAP: u32 = 4 << 20;
 
@@ -63,53 +61,31 @@ impl std::fmt::Display for UnknownMonitor {
     }
 }
 
-/// What the desktop itself says about the monitors its portal shares.
-#[derive(Debug, Default)]
-pub struct Survey {
-    /// The size of each monitor's picture in pixels, where it is known.
-    pub pixels: Vec<Option<(u32, u32)>>,
-    /// Why the monitors can't be controlled from this program, worded for the
-    /// people at both computers; `None` when they can.
-    pub view_only: Option<String>,
-}
-
-/// Ask the desktop about the `shared` monitors, and whether it would take a
-/// virtual pointer and keyboard.
-pub fn survey(shared: &[Shared]) -> Survey {
+/// The size in pixels of each of the `shared` monitors' pictures, where the
+/// desktop tells it. A turned monitor's picture comes as it is sent the
+/// monitor, on its side, and the pointer is placed on it the same way.
+pub fn pixels(shared: &[Shared]) -> Vec<Option<(u32, u32)>> {
     let outputs = Desktop::connect()
         .inspect_err(|e| debug!("no word from the desktop about its monitors: {e:#}"))
         .map_or(Vec::new(), |desktop| desktop.seen.outputs);
     let pixels = |monitor| Some(outputs[outputs::find(&outputs, monitor)?].mode).filter(|&(w, h)| w > 0 && h > 0);
-    let refused = shared.iter().find_map(|monitor| Access::to(monitor).err());
-    Survey {
-        pixels: shared.iter().map(pixels).collect(),
-        view_only: refused.map(|e| {
-            debug!("no input: {e:#}");
-            explain(&e, Path::new("/.flatpak-info").exists())
-        }),
-    }
+    shared.iter().map(pixels).collect()
 }
 
-/// Move the pointer by a pixel and back, so a desktop on which nothing moves
-/// draws a new picture. Does nothing where the pointer can't be used.
-pub fn stir(shared: &Shared) {
-    let moved = Access::to(shared).and_then(|mut access| {
-        let pointer = access.pointer();
-        for (time, dx) in [(0, 1.0), (STIR_PAUSE.as_millis() as u32, -1.0)] {
-            pointer.motion(time, dx, 0.0);
-            pointer.frame();
-            access.desktop.flush()?;
-            std::thread::sleep(STIR_PAUSE);
-        }
-        pointer.destroy();
-        access.desktop.flush()
-    });
-    if let Err(e) = moved {
-        debug!("not moving the pointer: {e:#}");
-    }
+/// Why the `shared` monitors can't be controlled from this program, worded for
+/// the people at both computers; `None` when the desktop would take a virtual
+/// pointer and keyboard for them.
+pub fn refusal(shared: &[Shared]) -> Option<String> {
+    shared.iter().find_map(|monitor| Access::to(monitor).err()).map(|e| explain(&e))
 }
 
-fn explain(error: &anyhow::Error, flatpak: bool) -> String {
+/// [`refusal`] for a pointer and keyboard that couldn't be made.
+pub fn explain(error: &anyhow::Error) -> String {
+    debug!("no input: {error:#}");
+    wording(error, Path::new("/.flatpak-info").exists())
+}
+
+fn wording(error: &anyhow::Error, flatpak: bool) -> String {
     let why = if error.is::<UnknownMonitor>() {
         "the mouse and keyboard only work when a whole monitor is shared, and LinuxPlay can't tell which one this is"
     } else if flatpak {
@@ -211,14 +187,25 @@ impl Access {
 }
 
 /// A virtual keyboard no longer used, with its connection.
-type Retired = (Connection, ZwpVirtualKeyboardV1);
+struct Retired {
+    desktop: Desktop,
+    keyboard: ZwpVirtualKeyboardV1,
+}
+
+impl Retired {
+    fn destroy(self) {
+        self.keyboard.destroy();
+        let _ = self.desktop.connection.flush();
+    }
+}
 
 /// The keyboards that may be the one the desktop holds for its seat's: the
 /// last one typed on, and on labwc the last one made. Once that keyboard is
 /// gone there is no keymap for new windows until someone presses a key of
 /// another, and some crash without one: slurp, for one, which asks what to
 /// share the next time. So these two stay until the next one takes over, or
-/// this process ends.
+/// this process ends. Their connections are read now and then, so what the
+/// compositor tells them (monitors coming and going) doesn't pile up there.
 #[derive(Default)]
 struct Kept {
     typed: Option<Retired>,
@@ -226,6 +213,8 @@ struct Kept {
 }
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept { typed: None, newest: None });
+/// How often the kept keyboards' connections are read.
+const KEPT_READ: Duration = Duration::from_secs(5);
 
 impl Kept {
     fn retire(&mut self, keyboard: Retired, typed: bool) {
@@ -236,16 +225,34 @@ impl Kept {
         } else {
             self.newest = Some(keyboard);
         }
-        for (connection, keyboard) in gone.into_iter().flatten() {
-            keyboard.destroy();
-            let _ = connection.flush();
+        gone.into_iter().flatten().for_each(Retired::destroy);
+        static READER: Once = Once::new();
+        READER.call_once(|| {
+            let reader = std::thread::Builder::new().name("linuxplay-kept".into()).spawn(|| loop {
+                std::thread::sleep(KEPT_READ);
+                KEPT.lock().unwrap().read();
+            });
+            if let Err(e) = reader {
+                warn!("can't keep the last keyboard's connection read: {e}");
+            }
+        });
+    }
+
+    /// Take in what the compositor sent; a connection it closed goes.
+    fn read(&mut self) {
+        for kept in [&mut self.typed, &mut self.newest] {
+            if kept.as_mut().is_some_and(|k| k.desktop.flush().is_err()) {
+                debug!("the desktop closed a kept keyboard's connection");
+                *kept = None;
+            }
         }
     }
 }
 
 /// A pointer and a keyboard on the desktop this process runs in.
 pub struct WlrootsInjector {
-    desktop: Desktop,
+    /// Always there until the injector is dropped.
+    desktop: Option<Desktop>,
     pointer: ZwlrVirtualPointerV1,
     virtual_keyboard: ZwpVirtualKeyboardV1,
     keyboard: Keyboard,
@@ -263,13 +270,13 @@ pub struct WlrootsInjector {
 
 impl WlrootsInjector {
     /// Connect to the desktop, with the pointer on the `shared` monitor. Where
-    /// [`survey`] found nothing against it this works.
+    /// [`refusal`] found nothing against it this works.
     pub fn connect(shared: &Shared) -> Result<Self> {
         let mut access = Access::to(shared)?;
         debug!("the pointer goes to {:?}", access.desktop.seen.outputs[access.monitor]);
         let pointer = access.pointer();
         let keymap = access.desktop.keymap(&access.seat)?;
-        let keyboard = Keyboard::new(keymap, layout::active().unwrap_or(0))?;
+        let keyboard = Keyboard::new(keymap, layout::start())?;
         let Access { mut desktop, keyboards, seat, size, .. } = access;
         let virtual_keyboard = keyboards.create_virtual_keyboard(&seat, &desktop.queue.handle(), ());
         let (keymap, length) = keymap_file(keyboard.keymap()).context("passing the keymap on")?;
@@ -277,7 +284,7 @@ impl WlrootsInjector {
         // A compositor that refuses either device says so now.
         desktop.queue.roundtrip(&mut desktop.seen).context("the desktop refused a virtual pointer or keyboard")?;
         Ok(Self {
-            desktop,
+            desktop: Some(desktop),
             pointer,
             virtual_keyboard,
             keyboard,
@@ -354,7 +361,7 @@ impl Injector for WlrootsInjector {
         if self.broken {
             return;
         }
-        if let Err(e) = self.desktop.flush() {
+        if let Err(e) = self.desktop.as_mut().map_or(Ok(()), Desktop::flush) {
             self.broken = true;
             warn!("the desktop no longer takes input: {e:#}");
         }
@@ -364,9 +371,10 @@ impl Injector for WlrootsInjector {
 impl Drop for WlrootsInjector {
     fn drop(&mut self) {
         self.pointer.destroy();
-        let _ = self.desktop.connection.flush();
-        let keyboard = (self.desktop.connection.clone(), self.virtual_keyboard.clone());
-        KEPT.lock().unwrap().retire(keyboard, self.typed);
+        let Some(desktop) = self.desktop.take() else { return };
+        let _ = desktop.connection.flush();
+        let retired = Retired { desktop, keyboard: self.virtual_keyboard.clone() };
+        KEPT.lock().unwrap().retire(retired, self.typed);
     }
 }
 
@@ -510,10 +518,10 @@ mod tests {
     #[test]
     fn the_reason_fits_the_case() {
         let refused = || anyhow::anyhow!("not offered").context("binding");
-        assert!(explain(&refused(), true).contains("AppImage"));
-        assert!(!explain(&refused(), false).contains("Flatpak"));
-        assert!(explain(&UnknownMonitor.into(), true).contains("whole monitor"));
-        assert!(explain(&refused(), false).starts_with("View only: "));
+        assert!(wording(&refused(), true).contains("AppImage"));
+        assert!(!wording(&refused(), false).contains("Flatpak"));
+        assert!(wording(&UnknownMonitor.into(), true).contains("whole monitor"));
+        assert!(wording(&refused(), false).starts_with("View only: "));
     }
 
     #[test]

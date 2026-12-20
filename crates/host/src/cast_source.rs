@@ -9,7 +9,13 @@
 //! or it asks the compositor for a second picture before it has the first, and
 //! is thrown out. So such a capture is started by hand, and the times of its
 //! pictures are set here.
+//!
+//! The first picture of such a start is handed over unfinished, but the
+//! compositor finishes drawing it into the same memory while the stream
+//! rests, so it is shown. On a still screen it is the only one until something
+//! changes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -61,12 +67,14 @@ fn keep_format(pad: &gst::Pad) {
 }
 
 /// Give every picture its time on `pipeline`'s clock, and leave out unfinished
-/// ones.
+/// ones after the first (see the top of this file).
 fn set_times(pad: &gst::Pad, pipeline: &gst::Pipeline) {
     let pipeline = pipeline.downgrade();
+    let first = AtomicBool::new(true);
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let (Some(pipeline), Some(picture)) = (pipeline.upgrade(), info.buffer_mut()) else { return gst::PadProbeReturn::Ok };
-        if picture.flags().contains(gst::BufferFlags::CORRUPTED) {
+        let unfinished = picture.flags().contains(gst::BufferFlags::CORRUPTED);
+        if !keep(unfinished, first.swap(false, Ordering::Relaxed)) {
             debug!("left out an unfinished picture");
             return gst::PadProbeReturn::Drop;
         }
@@ -78,8 +86,14 @@ fn set_times(pad: &gst::Pad, pipeline: &gst::Pipeline) {
         gst::ParentBufferMeta::add(picture, &original);
         picture.set_pts(time);
         picture.set_dts(gst::ClockTime::NONE);
+        picture.unset_flags(gst::BufferFlags::CORRUPTED);
         gst::PadProbeReturn::Ok
     });
+}
+
+/// Is a picture shown?
+fn keep(unfinished: bool, first: bool) -> bool {
+    !unfinished || first
 }
 
 /// When a picture was captured: the compositor's time for it, which is on the
@@ -100,6 +114,13 @@ mod tests {
         for odd in [None, Some(gst::ClockTime::ZERO), Some(now - ms(1_000)), Some(now + ms(1))] {
             assert_eq!(captured_at(odd, now), now);
         }
+    }
+
+    #[test]
+    fn of_the_unfinished_pictures_only_the_first_is_shown() {
+        assert!(keep(true, true));
+        assert!(!keep(true, false));
+        assert!(keep(false, false) && keep(false, true));
     }
 
     #[test]

@@ -286,7 +286,10 @@ impl Host {
     async fn displays(&self) -> Result<(Vec<MonitorInfo>, Option<String>)> {
         let found = match self.capture_kind {
             CaptureKind::X11 => capture::monitors_x11().map(|monitors| (monitors, None)),
-            CaptureKind::Portal => self.portal().await.map(|p| (p.monitors(), p.view_only().map(str::to_string))),
+            CaptureKind::Portal => match self.portal().await {
+                Ok(p) => Ok((p.monitors(), p.view_only().await)),
+                Err(e) => Err(e),
+            },
             CaptureKind::Test => match &self.test_desktop {
                 Ok(view_only) => Ok((capture::monitors_test(self.cfg.test_picture), view_only.clone())),
                 Err(why) => Err(anyhow!(why.clone())),
@@ -310,6 +313,9 @@ impl Host {
             CaptureKind::X11 => capture::open_x11(fps, &find(capture::monitors_x11()?)?, control),
             CaptureKind::Portal => {
                 let stream = self.portal().await?.open_stream(index, fps, control).await?;
+                if let Some(why) = &stream.view_only {
+                    *self.notice.lock().unwrap() = Some(why.clone());
+                }
                 Ok(capture::from_portal(stream))
             }
             CaptureKind::Test => {

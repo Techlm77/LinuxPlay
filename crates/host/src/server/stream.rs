@@ -151,7 +151,10 @@ impl Host {
             None => false,
         };
         let source = if gpu { capture.gpu_source.as_deref().unwrap_or(&capture.source) } else { &capture.source };
-        let video = VideoPipeline::start(source, gpu, enc, plan.fps, plan.start_kbps, plan.max_kbps, on_error(end_tx.clone()))?;
+        // Starting it waits on the capture, which may take a moment.
+        let (source, (fps, start_kbps, max_kbps), failed) = (source.to_string(), (plan.fps, plan.start_kbps, plan.max_kbps), on_error(end_tx.clone()));
+        let video =
+            tokio::task::spawn_blocking(move || VideoPipeline::start(&source, gpu, enc, fps, start_kbps, max_kbps, failed)).await??;
         let audio = if give_audio {
             AudioPipeline::start(on_error(end_tx.clone()))
                 .inspect_err(|e| warn!("no audio: {e:#}"))
@@ -245,7 +248,6 @@ impl Host {
                 },
                 Some(ev) = ev_rx.recv() => match ev {
                     SessionEvent::Connected => {
-                        capture.stir();
                         video.force_keyframe();
                         if !grant.control {
                             self.announce_view_only(&hello.name);

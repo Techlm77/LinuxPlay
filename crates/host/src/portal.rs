@@ -38,7 +38,7 @@ use crate::clipboard::{self, Port};
 use crate::input::gamepad::{Feedback, Gamepads};
 use ashpd::desktop::clipboard::Clipboard as ClipboardPortal;
 use crate::ei::{Command, EiInput, Target};
-use crate::input::wlroots::{self, Shared, Survey, WlrootsInjector};
+use crate::input::wlroots::{self, Shared, WlrootsInjector};
 use crate::input::{self, InputTx};
 
 /// The size of a virtual screen. The compositor makes it as large as the
@@ -47,8 +47,6 @@ pub const VIRTUAL_SIZE: (u32, u32) = (1920, 1080);
 /// How long the trial run that reads a stream's real picture size may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Set by Hyprland for everything started in it.
-const HYPRLAND: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 const NO_SCREENCAST: &str = "this desktop offers no way to share its screen. sway and labwc need \
      xdg-desktop-portal-wlr for it, Hyprland needs xdg-desktop-portal-hyprland; install it, then log out and in again";
 const NOTHING_CHOSEN: &str = "no screen was chosen on the shared computer. If it didn't ask for one, its desktop portal \
@@ -83,8 +81,6 @@ enum Link {
         session: Arc<Session<Screencast>>,
         /// The grant was saved, so a new session starts without asking.
         remembered: bool,
-        /// Why the desktop can't be controlled, if it can't.
-        view_only: Option<String>,
     },
 }
 
@@ -126,9 +122,8 @@ pub struct PortalStream {
     pub input: Option<InputTx>,
     /// Where rumble from the session's virtual gamepads goes.
     pub feedback: Feedback,
-    /// The monitor, where the portal sends a picture only when the screen
-    /// changes: see [`crate::capture::Capture::stir`].
-    pub still: Option<Shared>,
+    /// Why this stream takes no input though it may control the desktop.
+    pub view_only: Option<String>,
     /// Keeps the PipeWire fd open and the input task running; dropping it
     /// stops the stream (the session itself stays on the [`PortalHost`]).
     pub _keep: StreamKeep,
@@ -239,7 +234,7 @@ impl PortalHost {
             }
             other => other,
         }
-        .map_err(|e| if declined(&e) { anyhow!(NOTHING_CHOSEN) } else { e })?;
+        .map_err(|e| if declined(&e) { e.context(NOTHING_CHOSEN) } else { e })?;
         let token = streams.restore_token().filter(|_| options.persist);
         if let Some(token) = token {
             save_token(token);
@@ -247,30 +242,31 @@ impl PortalHost {
         let remembered = token.is_some();
         let mut monitors = shared_monitors(streams.streams())?;
         let shared: Vec<Shared> = monitors.iter().map(|m| m.shared.clone()).collect();
-        let Survey { pixels, view_only } = tokio::task::spawn_blocking(move || wlroots::survey(&shared)).await?;
+        let pixels = tokio::task::spawn_blocking(move || wlroots::pixels(&shared)).await?;
         for (monitor, pixels) in monitors.iter_mut().zip(pixels) {
             // There are no virtual screens here whose size could be chosen.
             monitor.choose_size = false;
             monitor.pixels = Some(pixels.unwrap_or((monitor.info.width, monitor.info.height)));
         }
-        match &view_only {
-            None => info!("input through a virtual pointer and keyboard"),
-            Some(why) => warn!("{why}"),
-        }
         Ok(Arc::new(Self {
             screencast: Arc::new(screencast),
-            link: Link::Cast { session: Arc::new(session), remembered, view_only },
+            link: Link::Cast { session: Arc::new(session), remembered },
             monitors,
             clipboard_task: None,
         }))
     }
 
     /// Why this desktop can only be watched, not controlled, if that is so.
-    pub fn view_only(&self) -> Option<&str> {
-        match &self.link {
-            Link::Cast { view_only, .. } => view_only.as_deref(),
-            Link::Remote { .. } => None,
+    /// Asked anew for every visit: a monitor may have gone since the last.
+    pub async fn view_only(&self) -> Option<String> {
+        let Link::Cast { .. } = self.link else { return None };
+        let shared: Vec<Shared> = self.monitors.iter().map(|m| m.shared.clone()).collect();
+        let why = tokio::task::spawn_blocking(move || wlroots::refusal(&shared)).await.ok().flatten();
+        match &why {
+            None => info!("input through a virtual pointer and keyboard"),
+            Some(why) => warn!("{why}"),
         }
+        why
     }
 
     /// Should an unattended host end this session when nobody is connected,
@@ -356,6 +352,7 @@ impl PortalHost {
         };
 
         let feedback = Feedback::default();
+        let mut view_only = None;
         let input = match &self.link {
             _ if !control => None,
             Link::Remote { remote, session, ei } => {
@@ -376,11 +373,18 @@ impl PortalHost {
                 tokio::spawn(inject(sink, rx, gamepads));
                 Some(tx)
             }
-            Link::Cast { view_only: Some(_), .. } => None,
-            Link::Cast { view_only: None, .. } => {
+            Link::Cast { .. } => {
                 let shared = mon.shared.clone();
-                let injector = tokio::task::spawn_blocking(move || WlrootsInjector::connect(&shared)).await??;
-                Some(input::spawn(injector, feedback.clone()))
+                match tokio::task::spawn_blocking(move || WlrootsInjector::connect(&shared)).await? {
+                    Ok(injector) => Some(input::spawn(injector, feedback.clone())),
+                    // The desktop changed since the visit began: watching still works.
+                    Err(e) => {
+                        let why = wlroots::explain(&e);
+                        warn!("{why}");
+                        view_only = Some(why);
+                        None
+                    }
+                }
             }
         };
 
@@ -391,7 +395,7 @@ impl PortalHost {
             height: picture.1,
             input,
             feedback,
-            still: (!remote).then(|| mon.shared.clone()),
+            view_only,
             _keep: StreamKeep { _fd: fd, _link: self.link.clone() },
         })
     }
@@ -412,6 +416,11 @@ fn wanted(kind: &str, fps: u32, size: &str, exactly: bool) -> String {
 /// `LINUXPLAY_ZERO_COPY=1` tries them on purpose.
 fn force_zero_copy() -> bool {
     std::env::var_os("LINUXPLAY_ZERO_COPY").is_some_and(|v| v == "1")
+}
+
+/// Hyprland sets this for everything started in it.
+fn on_hyprland() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
 
 /// What the portal shares, as displays to offer.
@@ -444,7 +453,7 @@ fn shared_monitors(streams: &[screencast::Stream]) -> Result<Vec<PortalMonitor>>
                 whole,
                 name: stream.mapping_id().map(str::to_string),
                 // Hyprland's portal says 0, 0 whichever monitor it is.
-                position: stream.position().filter(|_| std::env::var_os(HYPRLAND).is_none()),
+                position: stream.position().filter(|_| !on_hyprland()),
                 size: reported,
             },
             pixels: None,
@@ -493,7 +502,7 @@ fn negotiated_size(source: &str) -> Option<(u32, u32)> {
 pub async fn input_test(notches: u32) -> Result<()> {
     let clipboard = clipboard::Clipboard::default();
     let host = PortalHost::create(PortalOptions { persist: false, virtual_display: false, clipboard: clipboard.port() }).await?;
-    if let Some(why) = host.view_only() {
+    if let Some(why) = host.view_only().await {
         bail!("{why}");
     }
     let path = match &host.link {

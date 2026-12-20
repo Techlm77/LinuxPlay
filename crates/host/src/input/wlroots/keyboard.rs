@@ -11,6 +11,8 @@ use anyhow::{Context as _, Result};
 use tracing::debug;
 use xkbcommon::xkb;
 
+use super::layout::Start;
+
 /// XKB keycodes are evdev codes offset by 8.
 const EVDEV_OFFSET: u32 = 8;
 const KEY_ENTER: u32 = 28;
@@ -41,8 +43,8 @@ impl Keyboard {
     /// A keyboard with the `seat`'s own keymap, so keys mean what they mean
     /// on this computer's keyboard. Without one (no keyboard is plugged in)
     /// it is the desktop's default, from `XKB_DEFAULT_LAYOUT` and friends.
-    /// Typing starts on `layout`, if the keymap has that many.
-    pub fn new(seat: Option<String>, layout: u32) -> Result<Self> {
+    /// Typing starts as `start` says, as far as the keymap allows.
+    pub fn new(seat: Option<String>, start: Start) -> Result<Self> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let compile = |text: String| {
             xkb::Keymap::new_from_string(&context, text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS)
@@ -64,9 +66,13 @@ impl Keyboard {
             }
         };
         let mut state = xkb::State::new(&keymap);
-        if layout < keymap.num_layouts() {
-            state.update_mask(0, 0, 0, 0, 0, layout);
-        }
+        let lock = |on: bool, name: &str| match keymap.mod_get_index(name) {
+            index if on && index != xkb::MOD_INVALID => 1 << index,
+            _ => 0,
+        };
+        let locked = lock(start.num_lock, xkb::MOD_NAME_NUM) | lock(start.caps_lock, xkb::MOD_NAME_CAPS);
+        let layout = if start.layout < keymap.num_layouts() { start.layout } else { 0 };
+        state.update_mask(0, 0, locked, 0, 0, layout);
         Ok(Self { state, keymap: text, held: HashSet::new() })
     }
 
@@ -129,7 +135,8 @@ mod tests {
         if keymap.is_none() {
             eprintln!("skipping: no keyboard layouts installed");
         }
-        Some(Keyboard::new(Some(keymap?.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)), layout).unwrap())
+        let start = Start { layout, ..Start::default() };
+        Some(Keyboard::new(Some(keymap?.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)), start).unwrap())
     }
 
     /// What an application reads from the keymap and the modifiers it is
@@ -196,6 +203,20 @@ mod tests {
     }
 
     #[test]
+    fn the_keypad_types_digits_where_num_lock_is_on() {
+        const KP1: u16 = 79;
+        let Some(off) = seat("us", "") else { return };
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(&context, off.keymap().to_string(), xkb::KEYMAP_FORMAT_TEXT_V1, 0).unwrap();
+        let on = Keyboard::new(Some(off.keymap().to_string()), Start { num_lock: true, ..Start::default() }).unwrap();
+        assert_eq!(typed(&off, KP1), "");
+        assert_eq!(typed(&on, KP1), "1");
+        let caps = Keyboard::new(Some(off.keymap().to_string()), Start { caps_lock: true, ..Start::default() }).unwrap();
+        assert_eq!(typed(&caps, A), "A");
+        assert!(keymap.mod_get_index(xkb::MOD_NAME_NUM) != xkb::MOD_INVALID);
+    }
+
+    #[test]
     fn a_key_goes_down_and_up_once() {
         let Some(mut k) = seat("us", "") else { return };
         assert!(k.key(LEFT_SHIFT, true));
@@ -220,9 +241,9 @@ mod tests {
             xkb_symbols "x" { key <K1> {[ a ]}; key <K2> {[ b ]}; };
         };"#;
         for useless in [tool.to_string(), "nonsense".to_string()] {
-            let k = Keyboard::new(Some(useless.clone()), 0).unwrap();
+            let k = Keyboard::new(Some(useless.clone()), Start::default()).unwrap();
             assert_ne!(k.keymap(), useless);
         }
-        assert!(Keyboard::new(None, 0).unwrap().keymap().contains("xkb_symbols"));
+        assert!(Keyboard::new(None, Start::default()).unwrap().keymap().contains("xkb_symbols"));
     }
 }

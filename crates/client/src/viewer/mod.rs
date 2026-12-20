@@ -46,6 +46,8 @@ const HINT_TIME: Duration = Duration::from_secs(6);
 const HINT: &str = "Ctrl+Alt+Shift +   Q disconnect · F fullscreen · M game mouse · S statistics";
 /// How long a warning stays up when a stream starts.
 const WARNING_TIME: Duration = Duration::from_secs(20);
+/// How long the stream may run with no picture before the window says why.
+const STILL_SCREEN: Duration = Duration::from_secs(3);
 /// Longest PIN or password that can be typed.
 const MAX_PIN_CHARS: usize = 128;
 /// Notices wrap at about this many characters.
@@ -75,7 +77,7 @@ enum Stage {
     Connecting { status: String },
     Pin { host: String, password: bool, typed: String, reply: oneshot::Sender<Option<String>> },
     Displays { host: String, monitors: Vec<MonitorInfo>, reply: oneshot::Sender<Option<u32>> },
-    Streaming { stream: Box<Stream>, host: String },
+    Streaming { stream: Box<Stream>, host: String, since: Instant },
     Ended { failure: Option<String> },
 }
 
@@ -397,7 +399,7 @@ impl Viewer {
         if self.gl.window.fullscreen_state() == sdl3::video::FullscreenType::Off {
             self.gl.fit_to((offer.width, offer.height));
         }
-        self.stage = Stage::Streaming { stream: Box::new(stream), host: offer.host_name };
+        self.stage = Stage::Streaming { stream: Box::new(stream), host: offer.host_name, since: Instant::now() };
         // A warning stays up longer than the key hint: it needs reading.
         let shown_for = if self.warning.is_some() { WARNING_TIME } else { HINT_TIME };
         self.hint_until = Some(Instant::now() + shown_for);
@@ -551,8 +553,13 @@ impl Viewer {
                 lines.push(Line::dim("Press its number · Esc to cancel"));
                 lines
             }
-            Stage::Streaming { host, .. } if !has_picture => {
-                vec![Line::title(host.clone()), Line::normal("Starting the stream…")]
+            Stage::Streaming { host, since, .. } if !has_picture => {
+                let mut lines = vec![Line::title(host.clone()), Line::normal("Starting the stream…")];
+                // Some desktops (sway, labwc) send a picture only when it changes.
+                if since.elapsed() >= STILL_SCREEN {
+                    lines.extend(wrap(&still_screen(host), WRAP_COLUMNS).into_iter().map(Line::dim));
+                }
+                lines
             }
             Stage::Streaming { .. } => Vec::new(),
             Stage::Ended { failure } => {
@@ -564,6 +571,11 @@ impl Viewer {
             }
         }
     }
+}
+
+/// Why no picture has come yet, though the stream runs.
+fn still_screen(host: &str) -> String {
+    format!("Nothing has moved on {host}'s screen yet. The picture appears when something changes there.")
 }
 
 /// The digit on a number key, from the top row or the keypad.
@@ -610,6 +622,12 @@ mod tests {
         assert_eq!(lines.join(" "), "the host declined the connection because nobody was there to accept it");
         assert_eq!(wrap("", 10), Vec::<String>::new());
         assert_eq!(wrap("unbreakablewordthatislong", 5), vec!["unbreakablewordthatislong"]);
+    }
+
+    #[test]
+    fn a_still_screen_is_explained() {
+        let text = still_screen("Office PC");
+        assert!(text.contains("Office PC's screen") && wrap(&text, WRAP_COLUMNS).len() <= 3);
     }
 
     #[test]
