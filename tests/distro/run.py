@@ -140,10 +140,11 @@ class Run:
         right = abs(down - NOTCHES) < 0.25 and abs(up - NOTCHES) < 0.25
         log = (self.out / f"input-{via}.log")
         log_text = log.read_text(errors="replace") if log.exists() else ""
-        if not kv.get("INPUT_SENT") and "RemoteDesktop" in log_text and "portal" in log_text.lower():
-            # This desktop has no remote-control portal at all: nothing to measure.
-            self.result.setdefault("observations", {})[f"scroll_{via}"] = {"right": None, "detail": "no RemoteDesktop portal"}
-            print(f"  n/a  scroll_{via}: this desktop has no RemoteDesktop portal", flush=True)
+        view_only = re.search(r"View only: .*", log_text)
+        if not kv.get("INPUT_SENT") and view_only:
+            # sway, labwc and Hyprland take no input from a Flatpak: nothing to measure.
+            self.result.setdefault("observations", {})[f"scroll_{via}"] = {"right": None, "detail": view_only.group(0)}
+            print(f"  n/a  scroll_{via}: {view_only.group(0)}", flush=True)
             return
         if via == "dbus":
             # The old path, kept as the fallback: recorded, not required (KDE's
@@ -221,7 +222,7 @@ class Run:
 
 def desktop_family(desktop):
     d = desktop.upper()
-    return "kde" if "KDE" in d else "gnome" if "GNOME" in d else d.lower()
+    return "kde" if "KDE" in d else "gnome" if "GNOME" in d else "labwc" if "LABWC" in d else d.lower()
 
 
 def gnome_answer(V, vm, path):
@@ -306,9 +307,20 @@ def cosmic_answer(V, vm, path):
     return True
 
 
+def slurp_answer(V, vm, path):
+    """sway's and labwc's portal has slurp ask which monitor to share: click on it."""
+    if V.ssh_run(vm, "pgrep -x slurp", timeout=30).returncode != 0:
+        return False
+    V.screendump(vm, path)
+    # Not where the last click was: the tablet reports only changes.
+    x, y = 300 + int(time.time()) % 100, 300
+    V.click(vm, x, y)
+    return True
+
+
 # How to answer the portal's screen-share dialog, per desktop. KDE needs
 # nothing: the guest authorizes LinuxPlay in KDE's permission store first.
-PORTAL_ANSWERS = {"gnome": gnome_answer, "cosmic": cosmic_answer}
+PORTAL_ANSWERS = {"gnome": gnome_answer, "cosmic": cosmic_answer, "sway": slurp_answer, "labwc": slurp_answer}
 
 
 # Which input paths to test, in order (--via).
