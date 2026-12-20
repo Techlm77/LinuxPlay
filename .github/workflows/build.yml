@@ -89,7 +89,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: LinuxPlay-AppImage
-          path: dist/*.AppImage
+          path: dist/*.AppImage*  # with its .zsync
 
   # The Flatpak bundle, from the same manifest as packaging/flatpak/build.sh.
   # Flathub's builder image; flatpak-builder's sandbox needs --privileged.
@@ -152,7 +152,7 @@ jobs:
             echo '```'
           } > notes.md
           gh release create "$TAG" --verify-tag --title "LinuxPlay $version" --notes-file notes.md \
-            *.flatpak *.AppImage
+            *.flatpak *.AppImage *.AppImage.zsync
 
   # Known vulnerabilities in dependencies (RustSec advisory database).
   audit:

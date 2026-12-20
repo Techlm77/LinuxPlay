@@ -35,6 +35,10 @@ chmod +x LinuxPlay-*-x86_64.AppImage
 ./LinuxPlay-*-x86_64.AppImage
 ```
 
+[AppManager](https://github.com/kem-a/AppManager), [Gear Lever](https://github.com/mijorus/gearlever) or
+[AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) can update it to a newer release.
+This works from the release after 2.3.1 on: with 2.3.1 or older, download the next one by hand once.
+
 <details>
 <summary>Build from source</summary>
 

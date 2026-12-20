@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build LinuxPlay as an AppImage: dist/LinuxPlay-<version>-<arch>.AppImage.
+# Build LinuxPlay as an AppImage: dist/LinuxPlay-<version>-<arch>.AppImage, and
+# the .zsync file next to it that AppImage updaters read.
 # Runs on Ubuntu 24.04 as root or with sudo: a CI runner, or locally with
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:24.04 packaging/appimage/build.sh
 # It bundles LinuxPlay, SDL 3 (built in) and GStreamer with the plugins LinuxPlay
@@ -60,7 +61,7 @@ echo "== Packages"
 export DEBIAN_FRONTEND=noninteractive
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq --no-install-recommends \
-    build-essential cmake pkg-config curl ca-certificates file patchelf git meson ninja-build \
+    build-essential cmake pkg-config curl ca-certificates file patchelf zsync git meson ninja-build \
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-x \
@@ -171,8 +172,11 @@ fetch "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimage
 fetch "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$ARCH" "$RUNTIME_SHA" "$WORK/runtime"
 chmod +x "$WORK/appimagetool"
 name="LinuxPlay-$VERSION-$ARCH.AppImage"
-(cd "$OUT" && rm -f "$name" &&
-    ARCH=$ARCH APPIMAGE_EXTRACT_AND_RUN=1 "$WORK/appimagetool" --no-appstream --runtime-file "$WORK/runtime" \
-        "$APPDIR" "$name" >/dev/null)
-[ "$(id -u)" != 0 ] || chown --reference="$SRC" "$OUT" "$OUT/$name"
-ls -l "$OUT/$name"
+# Where updaters look for a newer release. With this, appimagetool also makes the
+# .zsync; VERSION it writes into the desktop file, as X-AppImage-Version.
+update="gh-releases-zsync|Techlm77|LinuxPlay|latest|LinuxPlay-*-$ARCH.AppImage.zsync"
+(cd "$OUT" && rm -f "$name" "$name.zsync" &&
+    ARCH=$ARCH VERSION=$VERSION APPIMAGE_EXTRACT_AND_RUN=1 "$WORK/appimagetool" --no-appstream --runtime-file "$WORK/runtime" \
+        -u "$update" "$APPDIR" "$name" >/dev/null)
+[ "$(id -u)" != 0 ] || chown --reference="$SRC" "$OUT" "$OUT/$name" "$OUT/$name.zsync"
+ls -l "$OUT/$name" "$OUT/$name.zsync"
