@@ -120,6 +120,27 @@ impl Host {
         n.show(note, None).await;
     }
 
+    /// Tell the person at this computer why nobody sees its screen.
+    pub(super) async fn announce_not_shared(&self, why: &str) {
+        let body = format!("The screen couldn't be shared: {why}.");
+        let before = self.notice.lock().unwrap().replace(body.clone());
+        let Some(n) = self.notifier.as_ref().filter(|_| before.as_ref() != Some(&body)) else { return };
+        let note = Note { summary: "LinuxPlay: screen not shared", body: &body, actions: &[], urgent: false, transient: false };
+        n.show(note, None).await;
+    }
+
+    /// Someone who was let in to control this computer can only watch: say
+    /// so, and why. Nothing to say where the desktop takes input.
+    pub(super) fn announce_view_only(&self, name: &str) {
+        let why = self.notice.lock().unwrap().clone();
+        let (Some(why), Some(n)) = (why, self.notifier.clone()) else { return };
+        let summary = format!("LinuxPlay: {name} can only watch");
+        // The stream goes on meanwhile.
+        tokio::spawn(async move {
+            n.show(Note { summary: &summary, body: &why, actions: &[], urgent: false, transient: true }, None).await
+        });
+    }
+
     pub(super) async fn announce_connected(&self, name: &str, ip: IpAddr) {
         info!("{name} ({ip}) connected without approval (unattended)");
         let Some(n) = &self.notifier else { return };

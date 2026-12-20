@@ -48,6 +48,17 @@ impl Drop for Rig {
 }
 
 async fn rig(name: &str, unattended: bool, displays: Option<BTreeSet<u32>>) -> Rig {
+    rig_on(name, unattended, displays, Ok(None)).await
+}
+
+/// A rig whose desktop can only be watched (`Ok(Some(why))`) or can't be
+/// shared at all (`Err(why)`).
+async fn rig_on(
+    name: &str,
+    unattended: bool,
+    displays: Option<BTreeSet<u32>>,
+    desktop: Result<Option<String>, String>,
+) -> Rig {
     init();
     let dir = std::env::temp_dir().join(format!("linuxplay-e2e-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -73,6 +84,7 @@ async fn rig(name: &str, unattended: bool, displays: Option<BTreeSet<u32>>) -> R
         account: None,
     };
     let mut host = Host::with_notifier(cfg, Identity::generate("host").unwrap(), trust, None).unwrap();
+    Arc::get_mut(&mut host).unwrap().test_desktop = desktop;
     Arc::get_mut(&mut host).unwrap().timeouts = Timeouts {
         hello: Duration::from_secs(2),
         pair: Duration::from_secs(5),
@@ -161,9 +173,39 @@ async fn view_only_approval_is_reported_to_the_client() {
     let (mut conn, _) = connect(&rig, &me, None, true).await.unwrap();
     assert_eq!(next(&mut conn).await.unwrap(), HostMsg::AwaitingApproval);
     decide(&rig.host, Decision::ViewOnly).await;
-    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::Approved { control: false, audio: false });
+    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::Approved { control: false, audio: false, view_only: None });
     let HostMsg::Monitors { monitors } = next(&mut conn).await.unwrap() else { panic!("expected displays") };
     assert_eq!(monitors.len(), 2);
+}
+
+/// The host may approve control, but a desktop that takes no input makes it
+/// view only, and both ends learn why.
+#[tokio::test]
+async fn a_desktop_without_input_is_view_only_and_says_why() {
+    let why = "View only: the desktop takes no input.";
+    let rig = rig_on("no-input", false, None, Ok(Some(why.into()))).await;
+    let me = Identity::generate("client").unwrap();
+    let (mut conn, _) = connect(&rig, &me, None, true).await.unwrap();
+    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::AwaitingApproval);
+    decide(&rig.host, Decision::Control).await;
+    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::Approved { control: false, audio: false, view_only: Some(why.into()) });
+    assert!(matches!(next(&mut conn).await.unwrap(), HostMsg::Monitors { .. }));
+    let status = rig.host.status();
+    assert!(!status.sessions[0].control, "the session isn't shown as controlling");
+    assert_eq!(status.notice.as_deref(), Some(why));
+}
+
+/// Clients up to 2.3.2 understand an error only before `Approved`.
+#[tokio::test]
+async fn a_screen_that_cant_be_shared_says_so_instead_of_approving() {
+    let rig = rig_on("no-screen", false, None, Err("this desktop offers no way to share its screen".into())).await;
+    let me = Identity::generate("client").unwrap();
+    let (mut conn, _) = connect(&rig, &me, None, true).await.unwrap();
+    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::AwaitingApproval);
+    decide(&rig.host, Decision::Control).await;
+    let why = "this desktop offers no way to share its screen";
+    assert_eq!(next(&mut conn).await.unwrap(), HostMsg::Error { message: why.into() });
+    assert_eq!(rig.host.status().notice, Some(format!("The screen couldn't be shared: {why}.")));
 }
 
 #[tokio::test]
@@ -179,7 +221,7 @@ async fn a_second_window_joins_the_approved_visit() {
     // Same device, while the first window is open: no new prompt, same grant.
     let (mut second, auth) = connect(&rig, &me, Some(first.host_fp), true).await.unwrap();
     assert!(!auth.paired);
-    assert_eq!(next(&mut second).await.unwrap(), HostMsg::Approved { control: false, audio: false });
+    assert_eq!(next(&mut second).await.unwrap(), HostMsg::Approved { control: false, audio: false, view_only: None });
     assert!(rig.host.approver.waiting().is_empty());
 
     // Another device still has to ask.

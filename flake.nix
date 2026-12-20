@@ -41,6 +41,7 @@
               sdl3
               gtk4
               libadwaita
+              libxkbcommon
               gst.gstreamer
               gst.gst-plugins-base
               libGL
@@ -87,6 +88,7 @@
               sdl3
               gtk4
               libadwaita
+              libxkbcommon
               gst.gstreamer
               gst.gst-plugins-base
               gst.gst-plugins-good

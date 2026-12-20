@@ -374,7 +374,10 @@ impl Viewer {
             }
             ConnectEvent::Warning(warning) => {
                 warn!("{warning}");
-                self.warning = Some(warning);
+                self.warning = Some(match self.warning.take() {
+                    Some(earlier) => format!("{earlier} {warning}"),
+                    None => warning,
+                });
             }
             ConnectEvent::Ended(failure) => self.end(failure),
         }
@@ -388,7 +391,8 @@ impl Viewer {
         let (stream, answer) = Stream::open(&offer, self.runtime.handle(), &self.bridge, wake, self.render.frame_notifier())?;
         self.render.set_video(Some(stream.video()));
         info!("streaming {} from {}", offer.monitor.name, offer.host_name);
-        let title = format!("{} · {} — LinuxPlay", offer.monitor.name, offer.host_name);
+        let watching = if offer.control { "" } else { " (view only)" };
+        let title = format!("{} · {}{watching} — LinuxPlay", offer.monitor.name, offer.host_name);
         let _ = self.gl.window.set_title(&title);
         if self.gl.window.fullscreen_state() == sdl3::video::FullscreenType::Off {
             self.gl.fit_to((offer.width, offer.height));

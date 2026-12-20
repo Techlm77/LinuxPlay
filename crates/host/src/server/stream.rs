@@ -244,7 +244,13 @@ impl Host {
                     StreamEnd::Failed(e) => return Err(anyhow!(e)),
                 },
                 Some(ev) = ev_rx.recv() => match ev {
-                    SessionEvent::Connected => video.force_keyframe(),
+                    SessionEvent::Connected => {
+                        capture.stir();
+                        video.force_keyframe();
+                        if !grant.control {
+                            self.announce_view_only(&hello.name);
+                        }
+                    }
                     SessionEvent::ChannelOpen(Channel::Control) => {
                         session.send(Channel::Control, encode(&ControlMsg::VideoSize { width, height }));
                         // Lets the client work out how old each frame is.

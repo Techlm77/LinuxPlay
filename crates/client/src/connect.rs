@@ -17,6 +17,9 @@ use linuxplay_proto::{DEFAULT_PORT, PROTOCOL_VERSION};
 use tokio::sync::oneshot;
 use tracing::debug;
 
+/// Longest text a host can have shown in the window, in characters.
+const MAX_HOST_TEXT: usize = 400;
+
 pub struct Request {
     /// What the user asked to connect to: an invite link, the name of one of
     /// the account's devices, or a network address.
@@ -77,8 +80,8 @@ pub enum ConnectEvent {
     },
     /// Set up the stream and reply with the SDP answer.
     Offer(Offer, oneshot::Sender<Result<String>>),
-    /// Something the user should know and act on, though the connection
-    /// goes ahead: the host can be reached from the internet.
+    /// Something the user should know though the connection goes ahead: the
+    /// host can be reached from the internet, or can only be watched.
     Warning(String),
     /// The connection is over; `Some` says why it failed.
     Ended(Option<String>),
@@ -197,6 +200,11 @@ async fn warn_if_exposed(server: &Server, ui: &UiSink) -> Result<()> {
     Ok(())
 }
 
+/// What a host wrote for the user, kept to a few lines of plain text.
+fn readable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(MAX_HOST_TEXT).collect()
+}
+
 async fn session(req: &Request, identity: &Identity, ui: &UiSink) -> Result<()> {
     let path = resolve(req).await?;
     let key = path.key(&req.target);
@@ -250,15 +258,23 @@ async fn session(req: &Request, identity: &Identity, ui: &UiSink) -> Result<()> 
             HostMsg::AwaitingApproval => {
                 ui.send(ConnectEvent::Status(format!("Waiting for someone at {display_name} to accept…"))).await?;
             }
-            HostMsg::Approved { control, .. } => break control,
+            HostMsg::Approved { control, view_only, .. } => {
+                if let (false, Some(why)) = (control, view_only) {
+                    ui.send(ConnectEvent::Warning(readable(&why))).await?;
+                }
+                break control;
+            }
             HostMsg::Error { message } => bail!(message),
             m => bail!("unexpected message: {m:?}"),
         }
     };
 
     // Choose a display from the host's list.
-    let HostMsg::Monitors { monitors } = conn.signal.expect().await? else {
-        bail!("expected the display list");
+    let monitors = match conn.signal.expect::<HostMsg>().await? {
+        HostMsg::Monitors { monitors } => monitors,
+        // Hosts up to 2.3.2 find out this late that they can't share.
+        HostMsg::Error { message } => bail!(message),
+        m => bail!("unexpected message: {m:?}"),
     };
     if monitors.is_empty() {
         bail!("the host has no displays to share");

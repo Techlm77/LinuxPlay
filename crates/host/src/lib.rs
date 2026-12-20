@@ -7,6 +7,7 @@
 mod approval;
 mod audio;
 mod capture;
+mod cast_source;
 mod clipboard;
 pub mod control;
 mod ei;

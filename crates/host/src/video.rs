@@ -15,6 +15,8 @@ use linuxplay_net::SessionHandle;
 use linuxplay_proto::signal::VideoCodec;
 use tracing::{debug, info, warn};
 
+use crate::cast_source;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Va,
@@ -455,7 +457,10 @@ impl VideoPipeline {
 
         let stopped = Arc::new(AtomicBool::new(false));
         watch_bus(&pipeline, stopped.clone(), on_error);
-        pipeline.set_state(gst::State::Playing).context("starting the video pipeline")?;
+        match cast_source::find(&pipeline) {
+            Some(source) => cast_source::start(&pipeline, &source)?,
+            None => drop(pipeline.set_state(gst::State::Playing).context("starting the video pipeline")?),
+        }
 
         Ok(Arc::new(Self {
             pipeline,

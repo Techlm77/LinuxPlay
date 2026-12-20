@@ -161,6 +161,10 @@ pub struct Hosting {
     /// (close the router's ports, use Tailscale). Show it prominently.
     #[serde(default)]
     pub warning: Option<String>,
+    /// How sharing the screen went the last time, if not as it should: it
+    /// failed, or connected devices can only watch. Says why.
+    #[serde(default)]
+    pub notice: Option<String>,
     /// Paired devices connect without being approved.
     pub unattended: bool,
     /// PINs to show: someone is pairing and has to type one.

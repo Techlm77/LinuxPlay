@@ -38,7 +38,7 @@ jobs:
             deps: >-
               dnf -y install curl gcc gcc-c++ cmake pkgconf-pkg-config
               gstreamer1-devel gstreamer1-plugins-base-devel SDL3-devel
-              gtk4-devel libadwaita-devel
+              gtk4-devel libadwaita-devel libxkbcommon-devel
           - name: Arch Linux
             image: archlinux:latest
             deps: >-

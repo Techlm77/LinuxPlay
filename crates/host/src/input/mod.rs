@@ -6,6 +6,7 @@
 //! the session's desktop; gamepads become virtual devices of their own.
 
 pub mod gamepad;
+pub mod wlroots;
 pub mod x11;
 
 use std::collections::HashSet;
@@ -153,7 +154,7 @@ impl InputGate {
     }
 }
 
-/// One input backend (XTest, the RemoteDesktop portal, uinput).
+/// One input backend (XTEST, or the virtual devices of wlroots desktops).
 pub trait Injector: Send + 'static {
     /// Absolute position, each axis normalised to `0..=POINTER_MAX`.
     fn pointer_abs(&mut self, x: u16, y: u16);

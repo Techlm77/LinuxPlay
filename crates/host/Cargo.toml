@@ -28,6 +28,7 @@ ksni = "0.3"
 libc.workspace = true
 rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 toml.workspace = true
@@ -36,6 +37,11 @@ tracing-subscriber.workspace = true
 x11rb = { version = "0.14", features = ["xtest", "randr", "xfixes"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 reis = { version = "0.7", features = ["tokio"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+xkbcommon = { version = "0.9", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

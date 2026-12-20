@@ -54,7 +54,7 @@ impl X11Injector {
 
 /// Take whole notches out of an accumulator, returning how many (signed),
 /// at most [`MAX_NOTCHES`] either way. Saturates instead of overflowing.
-fn notches(acc: &mut i32, delta: i32) -> i32 {
+pub(super) fn notches(acc: &mut i32, delta: i32) -> i32 {
     *acc = acc.saturating_add(delta);
     let n = (*acc / NOTCH).clamp(-MAX_NOTCHES, MAX_NOTCHES);
     *acc -= n * NOTCH;

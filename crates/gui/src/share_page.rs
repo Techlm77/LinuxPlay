@@ -26,6 +26,8 @@ pub struct SharePage {
     busy: Cell<bool>,
     spinner: gtk::Spinner,
     account_server: adw::ActionRow,
+    /// What went wrong, or is limited, when the screen was last shared.
+    notice: adw::ActionRow,
     password: adw::ActionRow,
     set_password: gtk::Button,
     remove_password: gtk::Button,
@@ -57,6 +59,9 @@ impl SharePage {
         let copy_server = icon_button("edit-copy-symbolic", "Copy");
         account_server.add_suffix(&copy_server);
         main.add(&account_server);
+        let notice = adw::ActionRow::builder().title_lines(0).visible(false).build();
+        notice.add_prefix(&gtk::Image::from_icon_name("dialog-information-symbolic"));
+        main.add(&notice);
         widget.add(&main);
 
         let options = adw::PreferencesGroup::builder()
@@ -122,6 +127,7 @@ impl SharePage {
             busy: Cell::new(false),
             spinner,
             account_server,
+            notice,
             password,
             set_password: set_password.clone(),
             remove_password: remove_password.clone(),
@@ -263,6 +269,9 @@ impl SharePage {
         let before = self.shown.borrow().as_ref().and_then(|h| h.as_ref().map(counts));
         *self.shown.borrow_mut() = Some(state.hosting.clone());
 
+        let notice = state.hosting.as_ref().and_then(|h| h.notice.as_deref());
+        self.notice.set_title(&glib::markup_escape_text(notice.unwrap_or("")));
+        self.notice.set_visible(notice.is_some());
         let Some(h) = &state.hosting else {
             self.account_server.set_visible(false);
             for list in [&self.pins, &self.waiting, &self.sessions, &self.invites] {

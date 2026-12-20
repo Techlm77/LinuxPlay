@@ -18,8 +18,8 @@
 //!
 //! After `Welcome` the host decides whether to share at all: it sends
 //! `AwaitingApproval` while the person at the host chooses, then `Approved`
-//! with what this session may do (or `Error` if declined). Only then come
-//! `Monitors`, `SelectMonitor`, `Offer` and `Answer`; the WebRTC DTLS
+//! with what this session may do (or `Error` if declined, or if the screen
+//! can't be shared after all). Only then come `Monitors`, `SelectMonitor`, `Offer` and `Answer`; the WebRTC DTLS
 //! fingerprints in those SDPs are therefore authenticated too.
 
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,14 @@ pub enum HostMsg {
     AwaitingApproval,
     /// Sharing is allowed; the displays follow. Without `control` the host
     /// ignores all input from this session.
-    Approved { control: bool, audio: bool },
+    Approved {
+        control: bool,
+        audio: bool,
+        /// Why there is no `control`, in words for the user, when it isn't the
+        /// choice of the person at the host: the host's desktop takes no input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_only: Option<String>,
+    },
     /// The displays available to stream; the client replies with
     /// [`ClientMsg::SelectMonitor`].
     Monitors { monitors: Vec<MonitorInfo> },
@@ -124,4 +131,27 @@ pub fn pairing_mac_input(role: &str, host_fp: &[u8], client_fp: &[u8]) -> Vec<u8
     v.extend_from_slice(host_fp);
     v.extend_from_slice(client_fp);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hosts and clients up to 2.3.2 know `Approved` without `view_only`.
+    #[test]
+    fn approval_is_understood_across_versions() {
+        let old = r#"{"type":"approved","control":true,"audio":false}"#;
+        let plain = HostMsg::Approved { control: true, audio: false, view_only: None };
+        assert_eq!(serde_json::from_str::<HostMsg>(old).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), old);
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldHostMsg {
+            Approved { control: bool },
+        }
+        let new = HostMsg::Approved { control: false, audio: true, view_only: Some("View only: …".into()) };
+        let OldHostMsg::Approved { control } = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert!(!control);
+    }
 }

@@ -152,15 +152,20 @@ impl Host {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow!("this host has too many connections open"))?;
-        acc.signal.send(&HostMsg::Approved { control: grant.control, audio: grant.audio }).await?;
-
-        // Only the displays this session may see (this is also what opens
-        // the Wayland share dialog).
-        let monitors: Vec<MonitorInfo> =
-            self.monitors().await?.into_iter().filter(|m| grant.allows_display(m.index)).collect();
+        // This opens the Wayland share dialog, and only then is it known
+        // whether this desktop can be controlled at all. Clients up to 2.3.2
+        // take an error only before `Approved`.
+        let (monitors, view_only) = self.displays().await?;
+        if view_only.is_some() && grant.control {
+            grant.control = false;
+            ticket.approve(grant.clone());
+        }
+        // Only the displays this session may see.
+        let monitors: Vec<MonitorInfo> = monitors.into_iter().filter(|m| grant.allows_display(m.index)).collect();
         if monitors.is_empty() {
             bail!("no display is shared with this device");
         }
+        acc.signal.send(&HostMsg::Approved { control: grant.control, audio: grant.audio, view_only }).await?;
         acc.signal.send(&HostMsg::Monitors { monitors: monitors.clone() }).await?;
         let index = match acc.signal.expect_within::<ClientMsg>(self.timeouts.select, "a display choice").await? {
             ClientMsg::SelectMonitor { index } => index,

@@ -170,6 +170,9 @@ pub struct Host {
     notifier: Option<Arc<Notifier>>,
     /// The Wayland portal session, created after the first approval.
     portal: AsyncMutex<Option<Arc<PortalHost>>>,
+    /// What to tell the person at this computer about sharing the screen:
+    /// see [`api::Hosting::notice`].
+    notice: Mutex<Option<String>>,
     /// Monitor indices currently streaming.
     active: Mutex<HashSet<u32>>,
     /// Which display, if any, currently carries the audio.
@@ -187,6 +190,9 @@ pub struct Host {
     guests: Mutex<HashMap<u64, String>>,
     /// Input "injected" by the test capture.
     pub(crate) test_input: Arc<Mutex<Vec<InputEvent>>>,
+    /// What the test capture's desktop allows: why it can only be watched,
+    /// if so, or why it can't be shared.
+    pub(crate) test_desktop: Result<Option<String>, String>,
 }
 
 impl Host {
@@ -228,6 +234,7 @@ impl Host {
             pins: PinBoard::new(notifier.clone()),
             notifier,
             portal: AsyncMutex::new(None),
+            notice: Mutex::default(),
             active: Mutex::default(),
             audio_owner: Mutex::default(),
             budget: Budget::default(),
@@ -237,6 +244,7 @@ impl Host {
             invites: Invites::default(),
             guests: Mutex::default(),
             test_input: Arc::default(),
+            test_desktop: Ok(None),
         }))
     }
 
@@ -257,27 +265,40 @@ impl Host {
     }
 
     /// In attended mode, end the screen share once nobody is connected, so
-    /// the next connection has to be granted again.
+    /// the next connection has to be granted again. Unattended it stays, unless
+    /// the next connection is better off with a new one.
     async fn release_portal_if_idle(&self) {
-        if self.cfg.unattended || self.capture_kind != CaptureKind::Portal {
+        if self.capture_kind != CaptureKind::Portal {
             return;
         }
         let mut guard = self.portal.lock().await;
         if !self.sessions.is_empty() {
             return;
         }
-        if let Some(p) = guard.take() {
+        if let Some(p) = guard.take_if(|p| !self.cfg.unattended || p.is_spent()) {
             p.close().await;
         }
     }
 
-    /// The displays this host can share.
-    async fn monitors(&self) -> Result<Vec<MonitorInfo>> {
-        match self.capture_kind {
-            CaptureKind::X11 => capture::monitors_x11(),
-            CaptureKind::Portal => Ok(self.portal().await?.monitors()),
-            CaptureKind::Test => Ok(capture::monitors_test(self.cfg.test_picture)),
+    /// The displays this host can share, and why they can only be watched if
+    /// this desktop takes no input from here. The person at this computer is
+    /// told when either is not as it should be.
+    async fn displays(&self) -> Result<(Vec<MonitorInfo>, Option<String>)> {
+        let found = match self.capture_kind {
+            CaptureKind::X11 => capture::monitors_x11().map(|monitors| (monitors, None)),
+            CaptureKind::Portal => self.portal().await.map(|p| (p.monitors(), p.view_only().map(str::to_string))),
+            CaptureKind::Test => match &self.test_desktop {
+                Ok(view_only) => Ok((capture::monitors_test(self.cfg.test_picture), view_only.clone())),
+                Err(why) => Err(anyhow!(why.clone())),
+            },
+        };
+        match &found {
+            Ok((_, view_only)) => *self.notice.lock().unwrap() = view_only.clone(),
+            // They said no themselves.
+            Err(e) if portal::declined(e) => {}
+            Err(e) => self.announce_not_shared(&format!("{e:#}")).await,
         }
+        found
     }
 
     /// Open a capture of one display; input only with `control`.
@@ -323,6 +344,7 @@ impl Host {
             .collect();
         api::Hosting {
             warning: self.exposure.warning(),
+            notice: self.notice.lock().unwrap().clone(),
             // The engine fills this in when it runs the account server.
             account_server: None,
             unattended: self.cfg.unattended,
@@ -418,7 +440,7 @@ impl Host {
             // dialog nobody is there to see.
             let host = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = host.portal().await {
+                if let Err(e) = host.displays().await {
                     warn!("screen sharing not granted yet; it will be asked again on the first connection: {e:#}");
                 }
             });

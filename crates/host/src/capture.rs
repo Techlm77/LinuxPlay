@@ -9,6 +9,7 @@ use linuxplay_proto::input::InputEvent;
 use linuxplay_proto::signal::MonitorInfo;
 use tracing::info;
 
+use crate::input::wlroots::{self, Shared};
 use crate::input::{self, Feedback, InputTx};
 use crate::monitor;
 use crate::portal::PortalStream;
@@ -53,7 +54,20 @@ pub struct Capture {
     pub input: Option<InputTx>,
     /// Where rumble from the session's virtual gamepads goes.
     pub feedback: Feedback,
+    /// The monitor, if its pictures come only when the screen changes.
+    still: Option<Shared>,
     _keep: Box<dyn Any + Send>,
+}
+
+impl Capture {
+    /// Have the desktop draw a new picture, now that the stream runs. On sway,
+    /// labwc and Hyprland the first picture may be sent before PipeWire listens,
+    /// and if nothing on the screen moves there is no second one.
+    pub fn stir(&self) {
+        if let Some(monitor) = self.still.clone() {
+            tokio::task::spawn_blocking(move || wlroots::stir(&monitor));
+        }
+    }
 }
 
 /// The monitors the X11 screen exposes.
@@ -87,6 +101,7 @@ pub fn open_x11(fps: u32, mon: &MonitorInfo, control: bool) -> Result<Capture> {
         height: mon.height,
         input,
         feedback,
+        still: None,
         _keep: Box::new(()),
     })
 }
@@ -163,6 +178,7 @@ pub fn open_test(
         height: mon.height,
         input: control.then(|| input::spawn(input::Recorder(log), feedback.clone())),
         feedback,
+        still: None,
         _keep: Box::new(()),
     }
 }
@@ -171,11 +187,12 @@ pub fn open_test(
 pub fn from_portal(stream: PortalStream) -> Capture {
     Capture {
         source: stream.source,
-        gpu_source: Some(stream.gpu_source),
+        gpu_source: stream.gpu_source,
         width: stream.width,
         height: stream.height,
         input: stream.input,
         feedback: stream.feedback,
+        still: stream.still,
         _keep: Box::new(stream._keep),
     }
 }

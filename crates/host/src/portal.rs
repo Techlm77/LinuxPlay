@@ -1,6 +1,9 @@
 //! Wayland capture and input through the desktop portals.
 //!
 //! One RemoteDesktop session carries the screen cast and input injection.
+//! Desktops whose portal has no RemoteDesktop (sway, labwc and Hyprland) get a
+//! session of the ScreenCast portal alone; input then goes to the compositor
+//! itself (see [`crate::input::wlroots`]), or the screen can only be watched.
 //! The user approves which monitors to share in the compositor's dialog; each
 //! shared monitor becomes a PipeWire stream the client can pick. Opening a
 //! stream hands back a `pipewiresrc` fragment and an input channel bound to
@@ -16,11 +19,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::Session;
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions, StartOptions};
-use ashpd::desktop::screencast::{CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::screencast::{
+    self, CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, StartCastOptions, Streams,
+};
 use ashpd::enumflags2::BitFlags;
 use linuxplay_net::fsutil;
 use linuxplay_proto::input::{InputEvent, MouseButton, POINTER_MAX};
@@ -28,10 +33,12 @@ use linuxplay_proto::signal::MonitorInfo;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::cast_source;
 use crate::clipboard::{self, Port};
 use crate::input::gamepad::{Feedback, Gamepads};
 use ashpd::desktop::clipboard::Clipboard as ClipboardPortal;
 use crate::ei::{Command, EiInput, Target};
+use crate::input::wlroots::{self, Shared, Survey, WlrootsInjector};
 use crate::input::{self, InputTx};
 
 /// The size of a virtual screen. The compositor makes it as large as the
@@ -39,6 +46,13 @@ use crate::input::{self, InputTx};
 pub const VIRTUAL_SIZE: (u32, u32) = (1920, 1080);
 /// How long the trial run that reads a stream's real picture size may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Set by Hyprland for everything started in it.
+const HYPRLAND: &str = "HYPRLAND_INSTANCE_SIGNATURE";
+const NO_SCREENCAST: &str = "this desktop offers no way to share its screen. sway and labwc need \
+     xdg-desktop-portal-wlr for it, Hyprland needs xdg-desktop-portal-hyprland; install it, then log out and in again";
+const NOTHING_CHOSEN: &str = "no screen was chosen on the shared computer. If it didn't ask for one, its desktop portal \
+     has no program to ask with; on sway and labwc, install slurp";
 
 /// A monitor shared through the portal.
 struct PortalMonitor {
@@ -48,16 +62,37 @@ struct PortalMonitor {
     mapping_id: Option<String>,
     /// The compositor reported no size (a virtual screen): ask for ours.
     choose_size: bool,
+    /// The same monitor, for finding it among the compositor's outputs.
+    shared: Shared,
+    /// The size of its picture, where it must not be read from PipeWire.
+    pixels: Option<(u32, u32)>,
+}
+
+/// The portal session, and how input gets to the desktop it shares.
+#[derive(Clone)]
+enum Link {
+    /// Screen cast and input in one session.
+    Remote {
+        remote: Arc<RemoteDesktop>,
+        session: Arc<Session<RemoteDesktop>>,
+        /// Input straight to the compositor, when it offers libei.
+        ei: Option<EiInput>,
+    },
+    /// A screen cast alone; input, if any, goes around the portal.
+    Cast {
+        session: Arc<Session<Screencast>>,
+        /// The grant was saved, so a new session starts without asking.
+        remembered: bool,
+        /// Why the desktop can't be controlled, if it can't.
+        view_only: Option<String>,
+    },
 }
 
 /// The host-wide portal session, created once and shared by every stream.
 pub struct PortalHost {
-    remote: Arc<RemoteDesktop>,
     screencast: Arc<Screencast>,
-    session: Arc<Session<RemoteDesktop>>,
+    link: Link,
     monitors: Vec<PortalMonitor>,
-    /// Input straight to the compositor, when it offers libei.
-    ei: Option<EiInput>,
     /// Shares the desktop's clipboard, when the portal offers it.
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -83,14 +118,17 @@ pub struct PortalOptions {
 /// One running screen-cast stream for a single monitor.
 pub struct PortalStream {
     pub source: String,
-    /// The same stream handing over GPU buffers (DMA-BUF).
-    pub gpu_source: String,
+    /// The same stream handing over GPU buffers (DMA-BUF), if that may be tried.
+    pub gpu_source: Option<String>,
     pub width: u32,
     pub height: u32,
     /// `None` for a view-only session: no input task runs at all.
     pub input: Option<InputTx>,
     /// Where rumble from the session's virtual gamepads goes.
     pub feedback: Feedback,
+    /// The monitor, where the portal sends a picture only when the screen
+    /// changes: see [`crate::capture::Capture::stir`].
+    pub still: Option<Shared>,
     /// Keeps the PipeWire fd open and the input task running; dropping it
     /// stops the stream (the session itself stays on the [`PortalHost`]).
     pub _keep: StreamKeep,
@@ -98,8 +136,7 @@ pub struct PortalStream {
 
 pub struct StreamKeep {
     _fd: OwnedFd,
-    _remote: Arc<RemoteDesktop>,
-    _session: Arc<Session<RemoteDesktop>>,
+    _link: Link,
 }
 
 fn token_path() -> PathBuf {
@@ -111,13 +148,36 @@ pub fn remove_token() -> Result<()> {
     fsutil::remove(&token_path())
 }
 
+fn saved_token() -> Option<String> {
+    match fsutil::read_private_text(&token_path()) {
+        Ok(t) => t.filter(|s| !s.trim().is_empty()),
+        Err(e) => {
+            warn!("ignoring the saved portal grant: {e:#}");
+            None
+        }
+    }
+}
+
+/// Did the person at this computer turn the share dialog down?
+pub fn declined(e: &anyhow::Error) -> bool {
+    // ashpd keeps the type inside to itself; its name is `Cancelled`.
+    let cancelled = |e: &ashpd::Error| matches!(e, ashpd::Error::Response(why) if format!("{why:?}") == "Cancelled");
+    e.chain().any(|cause| cause.downcast_ref::<ashpd::Error>().is_some_and(cancelled))
+}
+
 impl PortalHost {
     /// Set up the portal and ask the user which monitors to share. With
     /// `persist` (unattended mode) a saved restore token may let it start
     /// silently and the grant is saved for next time; without it the
     /// compositor dialog always appears and nothing is saved.
     pub async fn create(options: PortalOptions) -> Result<Arc<Self>> {
-        let remote = RemoteDesktop::new().await.context("connecting to the RemoteDesktop portal")?;
+        let remote = match RemoteDesktop::new().await {
+            Err(ashpd::Error::PortalNotFound(_)) => {
+                info!("this desktop's portal has no RemoteDesktop; sharing the screen with ScreenCast alone");
+                return Self::create_cast(options).await;
+            }
+            other => other.context("connecting to the RemoteDesktop portal")?,
+        };
         let screencast = Screencast::new().await.context("connecting to the ScreenCast portal")?;
         let session = remote.create_session(Default::default()).await.context("creating a portal session")?;
         let PortalOptions { persist, virtual_display, clipboard } = options;
@@ -127,13 +187,7 @@ impl PortalHost {
             let (r, clip) = request(&remote, &screencast, &session, None, false, sources).await?;
             return Self::from_response(remote, screencast, session, r, clip, clipboard).await;
         }
-        let saved = match fsutil::read_private_text(&token_path()) {
-            Ok(t) => t.filter(|s| !s.trim().is_empty()),
-            Err(e) => {
-                warn!("ignoring the saved portal grant: {e:#}");
-                None
-            }
-        };
+        let saved = saved_token();
         let (response, clip) = match request(&remote, &screencast, &session, saved.as_deref(), true, sources).await {
             Ok(r) => r,
             Err(e) => {
@@ -157,50 +211,74 @@ impl PortalHost {
         clipboard_portal: Option<ClipboardPortal>,
         clipboard: Port,
     ) -> Result<Arc<Self>> {
-        let mut monitors = Vec::new();
-        for (index, stream) in response.streams().iter().enumerate() {
-            // A virtual screen has no size until the stream negotiates one.
-            let reported = stream.size().map(|(w, h)| (w as u32, h as u32)).filter(|&(w, h)| w > 0 && h > 0);
-            let (width, height) = reported.unwrap_or(VIRTUAL_SIZE);
-            let (x, y) = stream.position().unwrap_or((0, 0));
-            let name = match stream.source_type() {
-                Some(SourceType::Virtual) => format!("Virtual display {}", index + 1),
-                _ => format!("Display {}", index + 1),
-            };
-            monitors.push(PortalMonitor {
-                info: MonitorInfo {
-                    index: index as u32,
-                    name,
-                    width,
-                    height,
-                    x,
-                    y,
-                    primary: index == 0,
-                },
-                node: stream.pipe_wire_node_id(),
-                mapping_id: stream.mapping_id().map(str::to_string),
-                choose_size: reported.is_none(),
-            });
-        }
-        if monitors.is_empty() {
-            return Err(anyhow!("the portal shared no monitors"));
-        }
-        info!(
-            "portal sharing {} monitor(s): {}",
-            monitors.len(),
-            monitors.iter().map(|m| format!("{} {}x{}", m.info.name, m.info.width, m.info.height)).collect::<Vec<_>>().join(", "),
-        );
+        let monitors = shared_monitors(response.streams())?;
         let ei = connect_ei(&remote, &session).await;
         let session = Arc::new(session);
         let clipboard_task = clipboard_portal.map(|portal| tokio::spawn(clipboard::portal::serve(portal, session.clone(), clipboard)));
         Ok(Arc::new(Self {
-            remote: Arc::new(remote),
             screencast: Arc::new(screencast),
-            session,
+            link: Link::Remote { remote: Arc::new(remote), session, ei },
             monitors,
-            ei,
             clipboard_task,
         }))
+    }
+
+    /// Share the screen with the ScreenCast portal alone. The compositor's
+    /// dialog and the remembered grant work as in [`create`](Self::create).
+    /// There is no clipboard: the portal's belongs to RemoteDesktop.
+    async fn create_cast(options: PortalOptions) -> Result<Arc<Self>> {
+        let screencast = match Screencast::new().await {
+            Err(ashpd::Error::PortalNotFound(_)) => bail!(NO_SCREENCAST),
+            other => other.context("connecting to the ScreenCast portal")?,
+        };
+        let saved = if options.persist { saved_token() } else { None };
+        let (session, streams) = match request_cast(&screencast, saved.as_deref(), options.persist).await {
+            Err(e) if options.persist && !declined(&e) => {
+                debug!("portal persist attempt failed, retrying without persistence: {e:#}");
+                request_cast(&screencast, None, false).await
+            }
+            other => other,
+        }
+        .map_err(|e| if declined(&e) { anyhow!(NOTHING_CHOSEN) } else { e })?;
+        let token = streams.restore_token().filter(|_| options.persist);
+        if let Some(token) = token {
+            save_token(token);
+        }
+        let remembered = token.is_some();
+        let mut monitors = shared_monitors(streams.streams())?;
+        let shared: Vec<Shared> = monitors.iter().map(|m| m.shared.clone()).collect();
+        let Survey { pixels, view_only } = tokio::task::spawn_blocking(move || wlroots::survey(&shared)).await?;
+        for (monitor, pixels) in monitors.iter_mut().zip(pixels) {
+            // There are no virtual screens here whose size could be chosen.
+            monitor.choose_size = false;
+            monitor.pixels = Some(pixels.unwrap_or((monitor.info.width, monitor.info.height)));
+        }
+        match &view_only {
+            None => info!("input through a virtual pointer and keyboard"),
+            Some(why) => warn!("{why}"),
+        }
+        Ok(Arc::new(Self {
+            screencast: Arc::new(screencast),
+            link: Link::Cast { session: Arc::new(session), remembered, view_only },
+            monitors,
+            clipboard_task: None,
+        }))
+    }
+
+    /// Why this desktop can only be watched, not controlled, if that is so.
+    pub fn view_only(&self) -> Option<&str> {
+        match &self.link {
+            Link::Cast { view_only, .. } => view_only.as_deref(),
+            Link::Remote { .. } => None,
+        }
+    }
+
+    /// Should an unattended host end this session when nobody is connected,
+    /// and start a new one for the next? Only where that asks nothing: the
+    /// session itself is fit for one stream (see
+    /// [`open_stream`](Self::open_stream)).
+    pub fn is_spent(&self) -> bool {
+        matches!(self.link, Link::Cast { remembered: true, .. })
     }
 
     pub fn monitors(&self) -> Vec<MonitorInfo> {
@@ -213,7 +291,11 @@ impl PortalHost {
         if let Some(task) = &self.clipboard_task {
             task.abort();
         }
-        if let Err(e) = self.session.close().await {
+        let closed = match &self.link {
+            Link::Remote { session, .. } => session.close().await,
+            Link::Cast { session, .. } => session.close().await,
+        };
+        if let Err(e) = closed {
             debug!("closing the portal session: {e}");
         }
         info!("screen share ended");
@@ -229,27 +311,36 @@ impl PortalHost {
             .find(|m| m.info.index == index)
             .ok_or_else(|| anyhow!("no such monitor {index}"))?;
 
-        let fd = self
-            .screencast
-            .open_pipe_wire_remote(&self.session, OpenPipeWireRemoteOptions::default())
-            .await
-            .context("opening the PipeWire remote")?;
+        let options = OpenPipeWireRemoteOptions::default();
+        let fd = match &self.link {
+            Link::Remote { session, .. } => self.screencast.open_pipe_wire_remote(session, options).await,
+            Link::Cast { session, .. } => self.screencast.open_pipe_wire_remote(session, options).await,
+        }
+        .context("opening the PipeWire remote")?;
         let (width, height) = (mon.info.width, mon.info.height);
         // Cap the framerate during PipeWire negotiation: a high-refresh
         // monitor otherwise delivers (and we'd encode) far more than needed.
         // A virtual screen takes its size from the same negotiation.
         let size = if mon.choose_size { format!(",width={width},height={height}") } else { String::new() };
-        let pipewire = format!("pipewiresrc fd={} path={} do-timestamp=true keepalive-time=1000", fd.as_raw_fd(), mon.node);
-        let source = format!("{pipewire} ! video/x-raw,max-framerate={fps}/1{size}");
-        let gpu_source = format!("{pipewire} ! video/x-raw(memory:DMABuf),max-framerate={fps}/1{size}");
+        let remote = matches!(self.link, Link::Remote { .. });
+        let name = if remote { String::new() } else { format!(" name={}", cast_source::NAME) };
+        let pipewire =
+            format!("pipewiresrc{name} fd={} path={} do-timestamp=true keepalive-time=1000", fd.as_raw_fd(), mon.node);
+        let stream_of = |kind| format!("{pipewire} ! {}", wanted(kind, fps, &size, remote));
+        let source = stream_of("video/x-raw");
+        let gpu_source = (remote || force_zero_copy()).then(|| stream_of("video/x-raw(memory:DMABuf)"));
 
         // The portal gives a monitor's size in the desktop's coordinates, which
         // a scaled desktop (say 1920x1080 at 135 %) makes smaller than the
         // pixels the compositor sends. The bitrate and the size the client is
         // told follow the picture, so read its real size from PipeWire.
         // Pointer positions are fractions of the picture: they keep the
-        // desktop's coordinates.
-        let picture = if mon.choose_size {
+        // desktop's coordinates. Without RemoteDesktop the size was asked of
+        // the compositor instead: xdg-desktop-portal-wlr 0.8 exits, ending the
+        // share, when a second stream follows the first on a still screen.
+        let picture = if let Some(pixels) = mon.pixels {
+            pixels
+        } else if mon.choose_size {
             (width, height)
         } else {
             let probe = source.clone();
@@ -265,24 +356,33 @@ impl PortalHost {
         };
 
         let feedback = Feedback::default();
-        let input = control.then(|| {
-            let (tx, rx) = input::channel();
-            let gamepads = Gamepads::new(feedback.clone());
-            let sink = match &self.ei {
-                Some(ei) => Sink::Ei {
-                    ei: ei.clone(),
-                    target: Target { x: mon.info.x, y: mon.info.y, width, height, mapping_id: mon.mapping_id.clone() },
-                },
-                None => Sink::Portal {
-                    remote: self.remote.clone(),
-                    session: self.session.clone(),
-                    node: mon.node,
-                    size: (width as f64, height as f64),
-                },
-            };
-            tokio::spawn(inject(sink, rx, gamepads));
-            tx
-        });
+        let input = match &self.link {
+            _ if !control => None,
+            Link::Remote { remote, session, ei } => {
+                let (tx, rx) = input::channel();
+                let gamepads = Gamepads::new(feedback.clone());
+                let sink = match ei {
+                    Some(ei) => Sink::Ei {
+                        ei: ei.clone(),
+                        target: Target { x: mon.info.x, y: mon.info.y, width, height, mapping_id: mon.mapping_id.clone() },
+                    },
+                    None => Sink::Portal {
+                        remote: remote.clone(),
+                        session: session.clone(),
+                        node: mon.node,
+                        size: (width as f64, height as f64),
+                    },
+                };
+                tokio::spawn(inject(sink, rx, gamepads));
+                Some(tx)
+            }
+            Link::Cast { view_only: Some(_), .. } => None,
+            Link::Cast { view_only: None, .. } => {
+                let shared = mon.shared.clone();
+                let injector = tokio::task::spawn_blocking(move || WlrootsInjector::connect(&shared)).await??;
+                Some(input::spawn(injector, feedback.clone()))
+            }
+        };
 
         Ok(PortalStream {
             source,
@@ -291,9 +391,74 @@ impl PortalHost {
             height: picture.1,
             input,
             feedback,
-            _keep: StreamKeep { _fd: fd, _remote: self.remote.clone(), _session: self.session.clone() },
+            still: (!remote).then(|| mon.shared.clone()),
+            _keep: StreamKeep { _fd: fd, _link: self.link.clone() },
         })
     }
+}
+
+/// What to ask PipeWire for: pictures of `kind` at no more than `fps`, as a
+/// step of a pipeline. xdg-desktop-portal-wlr takes a stream that asks for
+/// something it doesn't have for a fatal error and exits, ending the share:
+/// without `exactly` a screen that has no `fps` (59.95 Hz counts as 59) may
+/// answer with its own rate.
+fn wanted(kind: &str, fps: u32, size: &str, exactly: bool) -> String {
+    let capped = format!("{kind},max-framerate={fps}/1{size}");
+    if exactly { capped } else { format!("capsfilter caps=\"{capped};{kind}{size}\"") }
+}
+
+/// For the same reason GPU buffers aren't tried on those desktops: the trial
+/// may fail (two graphics cards, say), and nothing would be shared at all.
+/// `LINUXPLAY_ZERO_COPY=1` tries them on purpose.
+fn force_zero_copy() -> bool {
+    std::env::var_os("LINUXPLAY_ZERO_COPY").is_some_and(|v| v == "1")
+}
+
+/// What the portal shares, as displays to offer.
+fn shared_monitors(streams: &[screencast::Stream]) -> Result<Vec<PortalMonitor>> {
+    let mut monitors = Vec::new();
+    for (index, stream) in streams.iter().enumerate() {
+        // A virtual screen has no size until the stream negotiates one.
+        let reported = stream.size().map(|(w, h)| (w as u32, h as u32)).filter(|&(w, h)| w > 0 && h > 0);
+        let (width, height) = reported.unwrap_or(VIRTUAL_SIZE);
+        let (x, y) = stream.position().unwrap_or((0, 0));
+        let name = match stream.source_type() {
+            Some(SourceType::Virtual) => format!("Virtual display {}", index + 1),
+            _ => format!("Display {}", index + 1),
+        };
+        let whole = !matches!(stream.source_type(), Some(SourceType::Window | SourceType::Virtual));
+        monitors.push(PortalMonitor {
+            info: MonitorInfo {
+                index: index as u32,
+                name,
+                width,
+                height,
+                x,
+                y,
+                primary: index == 0,
+            },
+            node: stream.pipe_wire_node_id(),
+            mapping_id: stream.mapping_id().map(str::to_string),
+            choose_size: reported.is_none(),
+            shared: Shared {
+                whole,
+                name: stream.mapping_id().map(str::to_string),
+                // Hyprland's portal says 0, 0 whichever monitor it is.
+                position: stream.position().filter(|_| std::env::var_os(HYPRLAND).is_none()),
+                size: reported,
+            },
+            pixels: None,
+        });
+    }
+    if monitors.is_empty() {
+        return Err(anyhow!("the portal shared no monitors"));
+    }
+    info!(
+        "portal sharing {} monitor(s): {}",
+        monitors.len(),
+        monitors.iter().map(|m| format!("{} {}x{}", m.info.name, m.info.width, m.info.height)).collect::<Vec<_>>().join(", "),
+    );
+    Ok(monitors)
 }
 
 /// The picture size a PipeWire source delivers, from a short trial run (the
@@ -328,7 +493,14 @@ fn negotiated_size(source: &str) -> Option<(u32, u32)> {
 pub async fn input_test(notches: u32) -> Result<()> {
     let clipboard = clipboard::Clipboard::default();
     let host = PortalHost::create(PortalOptions { persist: false, virtual_display: false, clipboard: clipboard.port() }).await?;
-    let path = if host.ei.is_some() { "libei" } else { "dbus" };
+    if let Some(why) = host.view_only() {
+        bail!("{why}");
+    }
+    let path = match &host.link {
+        Link::Remote { ei: Some(_), .. } => "libei",
+        Link::Remote { ei: None, .. } => "dbus",
+        Link::Cast { .. } => "wlroots",
+    };
     let stream = host.open_stream(0, 30, true).await?;
     let input = stream.input.clone().context("the stream took no input")?;
     let send = |ev: InputEvent| input.push(ev).map(drop).map_err(|_| anyhow!("the input queue is full"));
@@ -451,6 +623,36 @@ async fn request(
         enabled
     });
     Ok((selected, clipboard))
+}
+
+/// A session of the ScreenCast portal alone, started. `persist` and `token`
+/// are as in [`request`]. These portals share monitors; a virtual screen is
+/// not among their sources.
+async fn request_cast(screencast: &Screencast, token: Option<&str>, persist: bool) -> Result<(Session<Screencast>, Streams)> {
+    let session = screencast.create_session(Default::default()).await.context("creating a portal session")?;
+    let options = SelectSourcesOptions::default()
+        .set_cursor_mode(CursorMode::Embedded)
+        .set_sources(BitFlags::from(SourceType::Monitor))
+        .set_multiple(true)
+        .set_restore_token(token)
+        .set_persist_mode(if persist { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot });
+    if token.is_none() {
+        info!("waiting for the screen-share dialog to be accepted…");
+    }
+    // These portals ask now, not when the session starts.
+    screencast
+        .select_sources(&session, options)
+        .await
+        .context("selecting the screens to share")?
+        .response()
+        .context("the screen-share request was denied")?;
+    let streams = screencast
+        .start(&session, None, StartCastOptions::default())
+        .await
+        .context("starting the portal session")?
+        .response()
+        .context("the screen-share request was denied")?;
+    Ok((session, streams))
 }
 
 /// Where one stream's input goes: straight to the compositor over libei, or
@@ -657,6 +859,28 @@ fn take_steps(acc: &mut i32, delta: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_slower_than_the_cap_is_taken_as_it_is() {
+        use gstreamer::prelude::*;
+        gstreamer::init().unwrap();
+        let caps = |exactly| {
+            let step = wanted("video/x-raw", 60, ",width=1920,height=1080", exactly);
+            let filter = gstreamer::parse::launch(&format!("identity ! {step} ! identity")).unwrap();
+            let filter = filter.downcast::<gstreamer::Bin>().unwrap().by_name("capsfilter0");
+            filter.map(|f| f.property::<gstreamer::Caps>("caps"))
+        };
+        // What xdg-desktop-portal-wlr offers for a fast and a 59.95 Hz screen.
+        let fast: gstreamer::Caps = "video/x-raw,width=1920,height=1080,max-framerate=[1/1,144/1]".parse().unwrap();
+        let slow: gstreamer::Caps = "video/x-raw,width=1920,height=1080,max-framerate=[1/1,59/1]".parse().unwrap();
+        let any = caps(false).expect("a caps filter");
+        let first = |offered: &gstreamer::Caps| {
+            let common = any.intersect_with_mode(offered, gstreamer::CapsIntersectMode::First);
+            common.structure(0).map(|s| s.value("max-framerate").unwrap().serialize().unwrap().to_string())
+        };
+        assert_eq!(first(&fast).as_deref(), Some("60/1"), "never more than is streamed");
+        assert_eq!(first(&slow).as_deref(), Some("[ 1/1, 59/1 ]"));
+    }
 
     #[test]
     fn hostile_scroll_steps_are_bounded() {
